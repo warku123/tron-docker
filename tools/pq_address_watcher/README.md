@@ -140,6 +140,15 @@ It prints one JSON object and exits non-zero when the state has not advanced for
 notification has waited more than 10 minutes. The Docker Compose service uses
 this as its health check.
 
+To verify webhook delivery without waiting for account activity:
+
+```shell
+./pq_address_watcher -config config.json -watchlist watchlist.txt -ping-webhook
+```
+
+It sends a message marked `TEST ONLY` and exits without touching the cursor or
+the outbox.
+
 ## Tests
 
 ```shell

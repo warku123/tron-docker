@@ -27,8 +27,13 @@ func (p *Pipeline) Handle(a Activity) {
 
 	notify, reason := shouldNotify(p.cfg, a)
 	if !notify {
-		p.log.Printf("suppressed %s from %s (%s) tx=%s block=%d",
-			a.Kind, a.Owner, reason, a.TxID, a.BlockNum)
+		// Below-threshold transfers are kept as a local record; a disabled
+		// category stays completely silent to keep exchange wallets from
+		// flooding the log.
+		if reason == "below min_trx" {
+			p.log.Printf("suppressed %s from %s (%s) tx=%s block=%d",
+				a.Kind, a.Owner, reason, a.TxID, a.BlockNum)
+		}
 		return
 	}
 

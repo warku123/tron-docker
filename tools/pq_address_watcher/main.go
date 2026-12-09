@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -18,6 +19,7 @@ func main() {
 	configPath := flag.String("config", "config.json", "path to the JSON config file")
 	watchlistPath := flag.String("watchlist", "watchlist.txt", "path to the address watchlist")
 	health := flag.Bool("health", false, "check local progress and exit")
+	ping := flag.Bool("ping-webhook", false, "send a TEST message to the configured webhook and exit")
 	flag.Parse()
 
 	if *health {
@@ -28,6 +30,15 @@ func main() {
 	if err != nil {
 		log.Fatalf("config error: %v", err)
 	}
+
+	if *ping {
+		wl, err := LoadWatchlist(*watchlistPath)
+		if err != nil {
+			log.Fatalf("watchlist error: %v", err)
+		}
+		os.Exit(runPingWebhook(cfg, wl))
+	}
+
 	logger, closeLog := setupLogging(cfg.LogDir)
 	defer closeLog()
 
@@ -67,6 +78,34 @@ func orDisabled(s string) string {
 		return "disabled"
 	}
 	return s
+}
+
+// runPingWebhook sends a clearly marked TEST message through the same delivery
+// path used for real alerts. It does not touch state or the outbox.
+func runPingWebhook(cfg *Config, wl *Watchlist) int {
+	text := fmt.Sprintf(":test_tube: *TEST ONLY — pq-address-watcher connectivity check*\n"+
+		"> watchlist: %d addresses (version %s)\n"+
+		"> node: %s\n"+
+		"> alert rule: TRX transfers at or above %s TRX\n"+
+		"> no account activity is implied; this message only verifies webhook delivery.",
+		wl.Len(), wl.Version(), cfg.NodeHTTP, cfg.MinTRX)
+
+	client := &http.Client{Timeout: cfg.WebhookTimeout()}
+	err := SendWebhook(context.Background(), client, cfg.WebhookURL, map[string]string{"text": text})
+
+	result := map[string]any{
+		"ok":                  err == nil,
+		"watchlist_addresses": wl.Len(),
+		"watchlist_version":   wl.Version(),
+	}
+	if err != nil {
+		result["error"] = err.Error()
+	}
+	_ = json.NewEncoder(os.Stdout).Encode(result)
+	if err != nil {
+		return 1
+	}
+	return 0
 }
 
 func setupLogging(dir string) (*log.Logger, func()) {

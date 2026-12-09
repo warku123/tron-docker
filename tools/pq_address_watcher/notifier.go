@@ -81,6 +81,12 @@ func (n *Notifier) deliver(ctx context.Context, p Pending) error {
 }
 
 func (n *Notifier) postJSON(ctx context.Context, url string, payload any) error {
+	return SendWebhook(ctx, n.http, url, payload)
+}
+
+// SendWebhook posts one JSON payload and treats any 2xx without an explicit
+// receiver-side failure as success.
+func SendWebhook(ctx context.Context, client *http.Client, url string, payload any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -90,7 +96,7 @@ func (n *Notifier) postJSON(ctx context.Context, url string, payload any) error 
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := n.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}

@@ -2,4 +2,5 @@ config.json
 watchlist.txt
 data/
 logs/
+*.log
 pq_address_watcher
