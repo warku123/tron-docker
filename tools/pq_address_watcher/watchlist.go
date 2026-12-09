@@ -1,10 +1,11 @@
 package main
 
 import (
-	"bufio"
 	"crypto/sha256"
+	"encoding/csv"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -12,12 +13,11 @@ import (
 	"time"
 )
 
-// WatchEntry is one candidate address, its human-readable label and an
-// optional per-address TRX alert threshold.
+// WatchEntry is one candidate address and its per-address alert thresholds.
 type WatchEntry struct {
-	Address   string
-	Label     string
-	MinTRXSun *int64
+	Address    string
+	MinTRXSun  int64
+	MinUSDTRaw int64
 }
 
 // Watchlist is a hot-reloadable set of candidate addresses.
@@ -110,23 +110,9 @@ func (w *Watchlist) Entries() []WatchEntry {
 	return out
 }
 
-func looksLikeAmount(s string) bool {
-	if s == "" {
-		return false
-	}
-	dot := false
-	for _, r := range s {
-		switch {
-		case r >= '0' && r <= '9':
-		case r == '.' && !dot:
-			dot = true
-		default:
-			return false
-		}
-	}
-	return true
-}
-
+// parseWatchlistFile reads CSV with the columns address,min_trx,min_usdt.
+// A header row is optional, blank lines are ignored, and lines starting with
+// '#' are comments. Both thresholds are required and are decimal amounts.
 func parseWatchlistFile(path string) ([]WatchEntry, string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -134,67 +120,66 @@ func parseWatchlistFile(path string) ([]WatchEntry, string, error) {
 	}
 	defer f.Close()
 
+	r := csv.NewReader(f)
+	r.Comment = '#'
+	r.TrimLeadingSpace = true
+	r.FieldsPerRecord = -1
+
 	var (
 		entries []WatchEntry
 		seen    = map[string]struct{}{}
-		lineNo  int
 	)
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		lineNo++
-		line := scanner.Text()
-		if idx := strings.IndexByte(line, '#'); idx >= 0 {
-			line = line[:idx]
+	for {
+		record, err := r.Read()
+		if err == io.EOF {
+			break
 		}
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
+		if err != nil {
+			return nil, "", fmt.Errorf("read watchlist %s: %w", path, err)
+		}
+		if len(record) == 0 {
 			continue
+		}
+		line, _ := r.FieldPos(0)
+		fields := make([]string, len(record))
+		empty := true
+		for i, field := range record {
+			fields[i] = strings.TrimSpace(field)
+			if fields[i] != "" {
+				empty = false
+			}
+		}
+		if empty {
+			continue
+		}
+		fields[0] = strings.TrimPrefix(fields[0], "\ufeff")
+		if strings.EqualFold(fields[0], "address") {
+			continue
+		}
+		if len(fields) != 3 {
+			return nil, "", fmt.Errorf("%s:%d: want address,min_trx,min_usdt", path, line)
 		}
 		addr := fields[0]
 		if err := ValidateAddress(addr); err != nil {
-			return nil, "", fmt.Errorf("%s:%d: %w", path, lineNo, err)
+			return nil, "", fmt.Errorf("%s:%d: %w", path, line, err)
 		}
 		if _, ok := seen[addr]; ok {
-			continue
+			return nil, "", fmt.Errorf("%s:%d: duplicate address %s", path, line, addr)
+		}
+		trxSun, err := ParseTRXToSun(fields[1])
+		if err != nil {
+			return nil, "", fmt.Errorf("%s:%d: min_trx: %w", path, line, err)
+		}
+		usdtRaw, err := ParseUSDTToRaw(fields[2])
+		if err != nil {
+			return nil, "", fmt.Errorf("%s:%d: min_usdt: %w", path, line, err)
 		}
 		seen[addr] = struct{}{}
-		var (
-			labelParts []string
-			minSun     *int64
-		)
-		for i, field := range fields[1:] {
-			if strings.HasPrefix(field, "min_trx=") {
-				if minSun != nil {
-					return nil, "", fmt.Errorf("%s:%d: multiple thresholds", path, lineNo)
-				}
-				sun, err := ParseTRXToSun(strings.TrimPrefix(field, "min_trx="))
-				if err != nil {
-					return nil, "", fmt.Errorf("%s:%d: min_trx: %w", path, lineNo, err)
-				}
-				minSun = &sun
-				continue
-			}
-			// Column form: ADDRESS  MIN_TRX  [LABEL]. The second token is the
-			// threshold when it looks like an amount.
-			if i == 0 && minSun == nil && looksLikeAmount(field) {
-				sun, err := ParseTRXToSun(field)
-				if err != nil {
-					return nil, "", fmt.Errorf("%s:%d: min_trx: %w", path, lineNo, err)
-				}
-				minSun = &sun
-				continue
-			}
-			labelParts = append(labelParts, field)
-		}
 		entries = append(entries, WatchEntry{
-			Address:   addr,
-			Label:     strings.Join(labelParts, " "),
-			MinTRXSun: minSun,
+			Address:    addr,
+			MinTRXSun:  trxSun,
+			MinUSDTRaw: usdtRaw,
 		})
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, "", fmt.Errorf("read watchlist: %w", err)
 	}
 	if len(entries) == 0 {
 		return nil, "", fmt.Errorf("watchlist %s contains no valid addresses", path)
@@ -202,11 +187,7 @@ func parseWatchlistFile(path string) ([]WatchEntry, string, error) {
 
 	items := make([]string, 0, len(entries))
 	for _, e := range entries {
-		item := e.Address + "\x00" + e.Label
-		if e.MinTRXSun != nil {
-			item += fmt.Sprintf("\x00min_trx=%d", *e.MinTRXSun)
-		}
-		items = append(items, item)
+		items = append(items, fmt.Sprintf("%s|%d|%d", e.Address, e.MinTRXSun, e.MinUSDTRaw))
 	}
 	sort.Strings(items)
 	sum := sha256.Sum256([]byte(strings.Join(items, "\n")))

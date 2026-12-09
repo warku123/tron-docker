@@ -12,22 +12,21 @@ import (
 	"time"
 )
 
+const DefaultUSDTContract = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+
 // Config is loaded from a standalone JSON file. See config.example.json.
 type Config struct {
 	NodeHTTP            string `json:"node_http"`
 	ZMQEndpoint         string `json:"zmq_endpoint"`
 	WebhookURL          string `json:"webhook_url"`
 	PhoneAlertURL       string `json:"phone_alert_url"`
-	MinTRX              string `json:"min_trx"`
+	USDTContract        string `json:"usdt_contract"`
 	StartBlock          int64  `json:"start_block"`
 	PollIntervalSeconds int    `json:"poll_interval_seconds"`
 	WebhookTimeoutSecs  int    `json:"webhook_timeout_seconds"`
 	NodeTimeoutSecs     int    `json:"node_timeout_seconds"`
 	StateDir            string `json:"state_dir"`
 	LogDir              string `json:"log_dir"`
-
-	// MinTRXSun is MinTRX converted to SUN. It is derived, not read from JSON.
-	MinTRXSun int64 `json:"-"`
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -45,17 +44,15 @@ func LoadConfig(path string) (*Config, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("invalid config %s: %w", path, err)
 	}
-	sun, err := ParseTRXToSun(cfg.MinTRX)
-	if err != nil {
-		return nil, fmt.Errorf("invalid config %s: min_trx: %w", path, err)
-	}
-	cfg.MinTRXSun = sun
 	return cfg, nil
 }
 
 func (c *Config) applyDefaults() {
 	if c.NodeHTTP == "" {
 		c.NodeHTTP = "http://127.0.0.1:8090"
+	}
+	if c.USDTContract == "" {
+		c.USDTContract = DefaultUSDTContract
 	}
 	if c.PollIntervalSeconds == 0 {
 		c.PollIntervalSeconds = 1
@@ -92,8 +89,8 @@ func (c *Config) validate() error {
 			return err
 		}
 	}
-	if strings.TrimSpace(c.MinTRX) == "" {
-		return errors.New("min_trx is required (use \"0\" to alert on every TRX transfer)")
+	if err := ValidateAddress(c.USDTContract); err != nil {
+		return fmt.Errorf("usdt_contract: %w", err)
 	}
 	if c.StartBlock < 0 {
 		return errors.New("start_block must be 0 (follow the chain head) or a positive block number")
@@ -102,10 +99,10 @@ func (c *Config) validate() error {
 		return errors.New("poll_interval_seconds must be between 1 and 60")
 	}
 	if c.WebhookTimeoutSecs < 1 || c.WebhookTimeoutSecs > 60 {
-		return errors.New("webhook_timeout_seconds must be between 1 and 60")
+		return errors.New("webhook_timeout_secs must be between 1 and 60")
 	}
 	if c.NodeTimeoutSecs < 1 || c.NodeTimeoutSecs > 120 {
-		return errors.New("node_timeout_seconds must be between 1 and 120")
+		return errors.New("node_timeout_secs must be between 1 and 120")
 	}
 	return nil
 }
@@ -136,9 +133,10 @@ func (c *Config) NodeTimeout() time.Duration {
 	return time.Duration(c.NodeTimeoutSecs) * time.Second
 }
 
-// ParseTRXToSun converts a decimal TRX amount into SUN without floating point
-// arithmetic. At most six decimal places are accepted.
-func ParseTRXToSun(raw string) (int64, error) {
+// ParseDecimal6 converts a decimal amount with at most six decimal places into
+// its smallest unit without floating point arithmetic. It is used for TRX
+// (SUN) and USDT (micro-USDT).
+func ParseDecimal6(raw string) (int64, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return 0, errors.New("empty amount")
@@ -175,13 +173,23 @@ func ParseTRXToSun(raw string) (int64, error) {
 		return 0, nil
 	}
 	if len(combined) > 18 {
-		return 0, fmt.Errorf("amount %q overflows int64 SUN", raw)
+		return 0, fmt.Errorf("amount %q overflows int64 smallest units", raw)
 	}
-	sun, err := strconv.ParseInt(combined, 10, 64)
+	value, err := strconv.ParseInt(combined, 10, 64)
 	if err != nil {
-		return 0, fmt.Errorf("amount %q overflows int64 SUN", raw)
+		return 0, fmt.Errorf("amount %q overflows int64 smallest units", raw)
 	}
-	return sun, nil
+	return value, nil
+}
+
+// ParseTRXToSun is a compatibility wrapper for watchlists and tests.
+func ParseTRXToSun(raw string) (int64, error) {
+	return ParseDecimal6(raw)
+}
+
+// ParseUSDTToRaw converts decimal USDT into six-decimal raw units.
+func ParseUSDTToRaw(raw string) (int64, error) {
+	return ParseDecimal6(raw)
 }
 
 func isDigits(s string) bool {

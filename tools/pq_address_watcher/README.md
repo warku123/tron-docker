@@ -3,7 +3,8 @@
 Watches a list of high-value TRON accounts on a single FullNode and sends a
 webhook alert as soon as one of them:
 
-- sends TRX at or above its configured threshold, or
+- sends TRX at or above its own `min_trx`,
+- sends USDT at or above its own `min_usdt`, or
 - submits an account permission update.
 
 Alerts are sent for newly packed blocks; the watcher does not wait for
@@ -12,21 +13,23 @@ solidification.
 ## How it works
 
 1. **Realtime path** — subscribes to the FullNode native ZeroMQ
-   `transactionTrigger` topic (`solidified = false`) and alerts as soon as the
-   block is packed. It covers TRX transfers.
+   `transactionTrigger` topic (`solidified = false`) and alerts on TRX transfers
+   as soon as the block is packed.
 2. **Block scanner** — follows every new block through
    `wallet/getnowblock` + `wallet/getblockbynum`. This is the authoritative path:
    it catches events lost to a slow ZeroMQ subscriber, restarts, and fork
-   switches. It also covers permission updates, because java-tron does not fill
-   `fromAddress` for `AccountPermissionUpdateContract` in the native event.
-   Alerts from both paths are deduplicated by
-   `txid + contract index + block hash`.
-3. **Reorg handling** — a `removed = true` event, a same-height block hash
+   switches. It reads TRX transfers and permission updates directly from the
+   block body.
+3. **USDT decoding** — for a watched address that initiates a contract call,
+   the scanner fetches `wallet/gettransactioninfobyid`, decodes the USDT
+   `Transfer` log, and applies that address's `min_usdt`. USDT alerts are
+   scan-only, a few seconds behind the realtime TRX path.
+4. **Reorg handling** — a `removed = true` event, a same-height block hash
    change, or a block whose `parentHash` does not extend the local tip rewinds
    the scanner to the common ancestor and sends corrections. Realtime alerts
    above the scan cursor are reconciled when the scanner reaches that height. A
    transaction re-included by the replacement fork alerts again on its new block.
-4. **Durable outbox** — every notification is written to disk before delivery
+5. **Durable outbox** — every notification is written to disk before delivery
    and retried with exponential backoff until the webhook accepts it.
 
 Prometheus and Loki are not involved. The service exposes no metrics endpoint;
@@ -34,11 +37,10 @@ normal operation is silent, and a local health check reports progress.
 
 ### What is deliberately not monitored
 
-Only outgoing TRX transfers and permission updates are reported. TRC10,
-TRC20/USDT calls, contract deployments, staking, voting and all other contract
-types are ignored. This keeps exchange hot wallets from flooding the on-call
-channel with routine activity. If USDT-sized movements become part of the
-scope, add dedicated TRC20 `Transfer` log decoding and a separate threshold.
+Only the configured USDT contract, TRX transfers, and permission updates are
+reported. Other TRC20 tokens, TRC10, contract deployments, staking, voting and
+all other contract types are ignored. This keeps exchange hot wallets from
+flooding the on-call channel with routine activity.
 
 ## Node requirements
 
@@ -72,8 +74,11 @@ event.subscribe = {
 ```
 
 ZeroMQ is optional: leave `zmq_endpoint` empty and the watcher runs on block
-scanning alone (typically one block behind, about 3 seconds). Keep the HTTP API
-enabled; `wallet/getnowblock` and `wallet/getblockbynum` must be reachable.
+scanning alone (TRX is typically one block behind, about 3 seconds).
+
+The HTTP API must expose `wallet/getnowblock`, `wallet/getblockbynum` and
+`wallet/gettransactioninfobyid`. The last one is required for USDT log decoding;
+if the node does not keep transaction info, USDT alerts cannot be produced.
 
 ## Configuration
 
@@ -86,7 +91,7 @@ webhook secret, so `config.json` is git-ignored.
 | `zmq_endpoint` | empty | Node ZeroMQ endpoint, for example `tcp://host.docker.internal:5555`. Empty disables the realtime path. |
 | `webhook_url` | required | Slack-compatible incoming webhook. Receives `{"text": "..."}`. |
 | `phone_alert_url` | empty | Optional escalation endpoint. Receives `{"message": "..."}` with a short ASCII summary. A phone failure never blocks the webhook alert. |
-| `min_trx` | required | Fallback threshold for watchlist lines that omit their own MIN_TRX column, in decimal TRX. Every address in the shipped list has an explicit per-address value. |
+| `usdt_contract` | mainnet USDT | Base58 contract whose `Transfer` logs are decoded. |
 | `start_block` | `0` | `0` starts at the current chain head (and processes that head block). A positive height backfills from that block. |
 | `poll_interval_seconds` | `1` | Scanner interval when caught up. Catch-up runs without sleeping. |
 | `webhook_timeout_seconds` | `10` | Per-attempt webhook timeout. |
@@ -98,12 +103,14 @@ webhook secret, so `config.json` is git-ignored.
 
 | Event | Behaviour |
 |---|---|
-| Watched address sends TRX at or above its threshold | Alert |
-| Watched address sends TRX below its threshold | Local log only |
+| Watched address sends TRX at or above its `min_trx` | Alert |
+| Watched address sends TRX below its `min_trx` | Local log only |
+| Watched address sends USDT at or above its `min_usdt` | Alert |
+| Watched address sends USDT below its `min_usdt` | Local log only |
 | Watched address submits an account permission update | Alert, regardless of amount |
 | Permission update transaction fails on chain | Alert, with `result` shown and a note that it did not take effect |
 | Watched address only receives a transfer | Never reported |
-| TRC10, TRC20/USDT, contract call, staking, voting, other contract | Never reported |
+| Other TRC20, TRC10, contract call, staking, voting | Never reported |
 
 An alert means "candidate account activity", not proof of a PQ attack.
 
@@ -120,49 +127,46 @@ alert queue.
 
 ## Watchlist
 
-`watchlist.txt` holds one base58 TRON address per line. `#` starts a comment.
-Each line has three columns: address, its own transfer threshold in TRX, and an
-optional free-text label:
+`watchlist.csv` is a CSV file with three columns:
 
 ```text
-# ADDRESS                              MIN_TRX   LABEL
-TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t    100       dormant-cold-wallet
-T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb    100000    exchange-cold-wallet
+address,min_trx,min_usdt
+TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,100,1000
+T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,100000,1000000
 ```
 
-The second column is the per-address alert threshold: an outgoing TRX transfer
-is reported only when it is at or above that address's value. Labels are notes
-only; the code never derives a threshold from a label or from any account
-category. Change one line to change one address.
+- `address` — base58 TRON address.
+- `min_trx` — decimal TRX; an outgoing TRX transfer is reported at or above it.
+- `min_usdt` — decimal USDT; an outgoing USDT transfer is reported at or above it.
+- Both thresholds are per address. `0` means alert on any transfer of that
+  asset. A header row is optional; blank lines and lines starting with `#` are
+  ignored.
+- Permission updates ignore both thresholds and are always reported.
 
-If a line omits the threshold, the global `min_trx` from `config.json` is used
-as a fallback. The shipped watchlist gives every address an explicit value. For
-backward compatibility, `min_trx=<TRX>` is also accepted as a key-value token.
-
-The file is validated (base58 checksum and `0x41` prefix, threshold syntax) and
-reloaded automatically when its mtime or size changes. A malformed edit keeps
-the previous list in place and logs the error, so a typo cannot blind the
-watcher.
+There is no label or account category: the address row is the only source of
+its thresholds. A malformed CSV keeps the previous list in place and logs the
+error, so a typo cannot blind the watcher. The file is reloaded automatically
+when its mtime or size changes.
 
 ## Run
 
 ```shell
 cp config.example.json config.json
-cp watchlist.example.txt watchlist.txt
-# edit config.json and watchlist.txt
+cp watchlist.example.csv watchlist.csv
+# edit config.json and watchlist.csv
 
 docker compose up -d --build
 docker compose logs -f
 ```
 
 The Compose file mounts the tool directory at `/app/conf`, not the two files
-individually, so replacing `watchlist.txt` atomically on the host is visible to
+individually, so replacing `watchlist.csv` atomically on the host is visible to
 the container's hot reload.
 
 Native run (Go 1.25+):
 
 ```shell
-go run . -config config.json -watchlist watchlist.txt
+go run . -config config.json -watchlist watchlist.csv
 ```
 
 State lives in `data/state.json` and `data/progress.json`. Deleting them makes
@@ -172,7 +176,7 @@ configuration or the watchlist.
 ## Health check
 
 ```shell
-./pq_address_watcher -config config.json -watchlist watchlist.txt -health
+./pq_address_watcher -config config.json -watchlist watchlist.csv -health
 ```
 
 It prints one JSON object and exits non-zero when:
@@ -190,7 +194,7 @@ Compose service uses this as its health check.
 To verify webhook delivery without waiting for account activity:
 
 ```shell
-./pq_address_watcher -config config.json -watchlist watchlist.txt -ping-webhook
+./pq_address_watcher -config config.json -watchlist watchlist.csv -ping-webhook
 ```
 
 It sends a message marked `TEST ONLY` and exits without touching the cursor or
@@ -202,17 +206,20 @@ the outbox.
 go test ./...
 ```
 
-The tests cover address encoding, config and threshold parsing, watchlist
-validation, per-address thresholds and hot reload, activity classification,
-dedupe, webhook retry and URL redaction, outbox persistence and rollback,
-gap backfill, same-height forks, realtime-only forks and permission updates.
+The tests cover address encoding, CSV parsing, per-address thresholds and hot
+reload, TRX and USDT activity classification, dedupe, webhook retry and URL
+redaction, outbox persistence and rollback, gap backfill, same-height forks,
+realtime-only forks and permission updates.
 
 ## Limitations
 
-- **No TRC20/USDT amount decoding.** USDT transfers are contract calls and are
-  not reported at all in this version. Add per-token `Transfer` log decoding and
-  a separate threshold before relying on this for USDT.
-- **No contract-call or staking monitoring.** Only TRX transfers and permission
+- **USDT only.** The watcher decodes `Transfer` logs from the configured USDT
+  contract. Other TRC20 tokens are ignored; add separate contract/decimals
+  handling before relying on them.
+- **USDT is scan-only.** It depends on `wallet/gettransactioninfobyid`; a node
+  without transaction info cannot produce USDT alerts.
+- **Six decimals.** Token amounts use the USDT six-decimal scale.
+- **No contract-call or staking monitoring.** Only TRX, USDT and permission
   updates are in scope.
 - **Single node.** The watcher trusts the configured FullNode. Point it at a
   node you control, not a public API.

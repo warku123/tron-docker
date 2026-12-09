@@ -16,8 +16,7 @@ func testNotifierConfig(webhook, phone string) *Config {
 	return &Config{
 		WebhookURL:          webhook,
 		PhoneAlertURL:       phone,
-		MinTRX:              "1",
-		MinTRXSun:           1_000_000,
+		USDTContract:        DefaultUSDTContract,
 		PollIntervalSeconds: 1,
 		WebhookTimeoutSecs:  5,
 		StateDir:            "data",

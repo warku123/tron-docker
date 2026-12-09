@@ -66,7 +66,7 @@ func checksum(payload []byte) []byte {
 // HexAddressToBase58 converts the 21-byte hex address returned by the HTTP API
 // (for example 41a614...) into its base58check form.
 func HexAddressToBase58(addr string) (string, error) {
-	raw, err := hex.DecodeString(strings.TrimPrefix(addr, "0x"))
+	raw, err := hex.DecodeString(strings.TrimPrefix(strings.TrimPrefix(addr, "0x"), "0X"))
 	if err != nil {
 		return "", fmt.Errorf("invalid hex address: %w", err)
 	}
@@ -74,6 +74,26 @@ func HexAddressToBase58(addr string) (string, error) {
 		return "", fmt.Errorf("not a TRON address: %s", addr)
 	}
 	return base58Encode(append(raw, checksum(raw)...)), nil
+}
+
+// LogAddressToBase58 handles the 20-byte address used in contract logs
+// (a614f8...) and the 21-byte form (41a614f8...).
+func LogAddressToBase58(addr string) (string, error) {
+	s := strings.TrimPrefix(strings.TrimPrefix(addr, "0x"), "0X")
+	if len(s) == 40 {
+		s = "41" + s
+	}
+	return HexAddressToBase58(s)
+}
+
+// TopicAddressToBase58 extracts the address from a 32-byte EVM log topic.
+// The topic holds the 20-byte address right-aligned; TRON adds the 0x41 prefix.
+func TopicAddressToBase58(topic string) (string, error) {
+	s := strings.TrimPrefix(strings.TrimPrefix(topic, "0x"), "0X")
+	if len(s) != 64 {
+		return "", fmt.Errorf("topic is %d hex characters, want 64", len(s))
+	}
+	return HexAddressToBase58("41" + s[24:])
 }
 
 // ValidateAddress checks the base58check encoding and the TRON 0x41 prefix.

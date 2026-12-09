@@ -15,6 +15,10 @@ import (
 // ErrBlockNotFound means the node does not have the requested block yet.
 var ErrBlockNotFound = errors.New("block not found")
 
+// ErrTransactionInfoNotFound means the node has no transaction info for the
+// requested id yet. USDT log decoding needs it, so the block must be retried.
+var ErrTransactionInfoNotFound = errors.New("transaction info not found")
+
 // Block is the subset of protocol.Block returned by wallet/getblockbynum and
 // wallet/getnowblock that the watcher needs.
 type Block struct {
@@ -85,6 +89,22 @@ func ContractTypeName(c Contract) string {
 	return ""
 }
 
+// Log is one contract log entry from wallet/gettransactioninfobyid.
+type Log struct {
+	Address string   `json:"address"`
+	Topics  []string `json:"topics"`
+	Data    string   `json:"data"`
+}
+
+// TransactionInfo is the subset of wallet/gettransactioninfobyid that the
+// watcher needs to decode TRC20 Transfer events.
+type TransactionInfo struct {
+	ID             string `json:"id"`
+	BlockNumber    int64  `json:"blockNumber"`
+	BlockTimeStamp int64  `json:"blockTimeStamp"`
+	Log            []Log  `json:"log"`
+}
+
 // TRONClient is a minimal FullNode HTTP client.
 type TRONClient struct {
 	baseURL string
@@ -153,6 +173,20 @@ func (c *TRONClient) BlockByNum(ctx context.Context, num int64) (*Block, error) 
 		return nil, ErrBlockNotFound
 	}
 	return &block, nil
+}
+
+func (c *TRONClient) TransactionInfo(ctx context.Context, txID string) (*TransactionInfo, error) {
+	var info TransactionInfo
+	req := struct {
+		Value string `json:"value"`
+	}{Value: txID}
+	if err := c.post(ctx, "/wallet/gettransactioninfobyid", req, &info); err != nil {
+		return nil, err
+	}
+	if info.ID == "" {
+		return nil, ErrTransactionInfoNotFound
+	}
+	return &info, nil
 }
 
 func truncate(s string, n int) string {

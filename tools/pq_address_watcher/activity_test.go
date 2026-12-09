@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
+	"strings"
 	"testing"
 	"time"
 )
@@ -15,14 +17,21 @@ const (
 	testHexB  = "410000000000000000000000000000000000000000"
 )
 
-func testWatchlist(t *testing.T) *Watchlist {
+func testWatchlistWith(t *testing.T, minTRX, minUSDT string) *Watchlist {
 	t.Helper()
-	path := writeTempWatchlist(t, testAddrA+"  test-a\n"+testAddrB+"\n")
+	path := writeTempWatchlist(t, "address,min_trx,min_usdt\n"+
+		testAddrA+","+minTRX+","+minUSDT+"\n"+
+		testAddrB+","+minTRX+","+minUSDT+"\n")
 	wl, err := LoadWatchlist(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return wl
+}
+
+func testWatchlist(t *testing.T) *Watchlist {
+	t.Helper()
+	return testWatchlistWith(t, "0", "0")
 }
 
 func testBlockJSON(t *testing.T, raw string) *Block {
@@ -32,6 +41,22 @@ func testBlockJSON(t *testing.T, raw string) *Block {
 		t.Fatal(err)
 	}
 	return &b
+}
+
+func topicWord(hexAddr string) string {
+	s := strings.TrimPrefix(strings.TrimPrefix(hexAddr, "0x"), "0X")
+	if len(s) == 42 && strings.HasPrefix(s, "41") {
+		s = s[2:]
+	}
+	return strings.Repeat("0", 64-len(s)) + s
+}
+
+func usdtLog(fromHex, toHex string, amount int64) Log {
+	return Log{
+		Address: strings.TrimPrefix(testHexA, "41"),
+		Topics:  []string{usdtTransferTopic, topicWord(fromHex), topicWord(toHex)},
+		Data:    fmt.Sprintf("%064x", amount),
+	}
 }
 
 func TestBlockActivitiesReportsOnlyTransfersAndPermissionUpdates(t *testing.T) {
@@ -109,24 +134,58 @@ func TestBlockActivitiesReportsOnlyTransfersAndPermissionUpdates(t *testing.T) {
 	}
 }
 
-func TestShouldNotifyThresholdAndPermissionRule(t *testing.T) {
-	const minSun = 100_000_000
-	if shouldNotify(Activity{Kind: KindTRXTransfer, AmountSun: 99_999_999}, minSun) {
+func TestUSDTActivityFromLog(t *testing.T) {
+	b := &Block{BlockID: "hash"}
+	b.BlockHeader.RawData.Number = 100
+	b.BlockHeader.RawData.Timestamp = 1700000000000
+	tx := Transaction{TxID: "tx-usdt"}
+	tx.Ret = []Ret{{ContractRet: "SUCCESS"}}
+
+	a, ok := usdtActivityFromLog(tx, usdtLog(testHexB, testHexA, 1_500_000), 2, b, testAddrA)
+	if !ok {
+		t.Fatal("USDT log was not decoded")
+	}
+	if a.Kind != KindUSDTTransfer || a.Owner != testAddrB || a.To != testAddrA ||
+		a.AmountUSDT != 1_500_000 || a.BlockNum != 100 || a.Result != "SUCCESS" {
+		t.Fatalf("unexpected USDT activity: %+v", a)
+	}
+	if a.Key != "tx-usdt:usdt:2:hash" {
+		t.Fatalf("unexpected key %q", a.Key)
+	}
+
+	other := usdtLog(testHexB, testHexA, 1)
+	other.Address = strings.Repeat("0", 40)
+	if _, ok := usdtActivityFromLog(tx, other, 0, b, testAddrA); ok {
+		t.Fatal("a log from another contract must be ignored")
+	}
+}
+
+func TestShouldNotifyUsesPerAddressThresholds(t *testing.T) {
+	entry := WatchEntry{MinTRXSun: 100_000_000, MinUSDTRaw: 50_000_000}
+	if shouldNotify(Activity{Kind: KindTRXTransfer, AmountSun: 99_999_999}, entry) {
 		t.Fatal("dust transfer must be suppressed")
 	}
-	if !shouldNotify(Activity{Kind: KindTRXTransfer, AmountSun: minSun}, minSun) {
-		t.Fatal("transfer at the threshold must notify")
+	if !shouldNotify(Activity{Kind: KindTRXTransfer, AmountSun: 100_000_000}, entry) {
+		t.Fatal("transfer at the TRX threshold must notify")
 	}
-	if !shouldNotify(Activity{Kind: KindPermissionUpdate}, minSun) {
+	if shouldNotify(Activity{Kind: KindUSDTTransfer, AmountUSDT: 49_999_999}, entry) {
+		t.Fatal("USDT below threshold must be suppressed")
+	}
+	if !shouldNotify(Activity{Kind: KindUSDTTransfer, AmountUSDT: 50_000_000}, entry) {
+		t.Fatal("USDT at the threshold must notify")
+	}
+	if !shouldNotify(Activity{Kind: KindPermissionUpdate}, entry) {
 		t.Fatal("permission updates must always notify")
 	}
-	if shouldNotify(Activity{Kind: "contract_call"}, minSun) {
+	if shouldNotify(Activity{Kind: "contract_call"}, entry) {
 		t.Fatal("other activity types must be ignored")
 	}
 }
 
-func TestPipelineUsesPerAddressThreshold(t *testing.T) {
-	path := writeTempWatchlist(t, testAddrA+"  100  global\n"+testAddrB+"  500  quiet\n")
+func TestPipelineUsesPerAddressThresholds(t *testing.T) {
+	path := writeTempWatchlist(t, "address,min_trx,min_usdt\n"+
+		testAddrA+",100,50\n"+
+		testAddrB+",500,500\n")
 	wl, err := LoadWatchlist(path)
 	if err != nil {
 		t.Fatal(err)
@@ -148,18 +207,29 @@ func TestPipelineUsesPerAddressThreshold(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if pending, _ := store.Stats(); pending != 1 {
-		t.Fatalf("pending = %d, want only the address using the global 100 TRX threshold", pending)
+	if err := pipe.Handle(Activity{
+		Key: "c", TxID: "c", BlockNum: 1, BlockHash: "h", Owner: testAddrA,
+		Kind: KindUSDTTransfer, AmountUSDT: 60_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipe.Handle(Activity{
+		Key: "d", TxID: "d", BlockNum: 1, BlockHash: "h", Owner: testAddrB,
+		Kind: KindUSDTTransfer, AmountUSDT: 60_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if pending, _ := store.Stats(); pending != 2 {
+		t.Fatalf("pending = %d, want the 200 TRX and 60 USDT alerts from address A", pending)
 	}
 }
 
-func TestFormatAlertAndTRXAmounts(t *testing.T) {
+func TestFormatAlertAndAmounts(t *testing.T) {
 	a := Activity{
 		TxID:        "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12",
 		BlockNum:    78123456,
 		BlockTimeMS: time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC).UnixMilli(),
 		Owner:       testAddrA,
-		Label:       "cold-wallet-1",
 		To:          testAddrB,
 		Kind:        KindTRXTransfer,
 		AmountSun:   1_234_500_000,
@@ -167,15 +237,24 @@ func TestFormatAlertAndTRXAmounts(t *testing.T) {
 		Source:      "scan",
 	}
 	text := formatAlert(a)
-	for _, want := range []string{"packed, not solidified", "cold-wallet-1", "1,234.5 TRX", "tronscan.org", "78,123,456", "SUCCESS"} {
+	for _, want := range []string{"packed, not solidified", "1,234.5 TRX", "tronscan.org", "78,123,456", "SUCCESS"} {
 		if !contains(text, want) {
 			t.Fatalf("alert text missing %q:\n%s", want, text)
 		}
 	}
 
+	usdt := a
+	usdt.Kind = KindUSDTTransfer
+	usdt.AmountUSDT = 2_500_000
+	usdtText := formatAlert(usdt)
+	for _, want := range []string{"USDT transfer", "2.5 USDT"} {
+		if !contains(usdtText, want) {
+			t.Fatalf("USDT alert missing %q:\n%s", want, usdtText)
+		}
+	}
+
 	perm := a
 	perm.Kind = KindPermissionUpdate
-	perm.Result = "SUCCESS"
 	permText := formatAlert(perm)
 	for _, want := range []string{"permission change", "regardless of amount", "account permission update"} {
 		if !contains(permText, want) {
@@ -193,6 +272,9 @@ func TestFormatAlertAndTRXAmounts(t *testing.T) {
 	}
 	if got := formatTRX(1); got != "0.000001" {
 		t.Fatalf("formatTRX(1 SUN) = %q", got)
+	}
+	if got := formatUSDT(1_500_000); got != "1.5" {
+		t.Fatalf("formatUSDT = %q", got)
 	}
 	if got := addThousands("78123456"); got != "78,123,456" {
 		t.Fatalf("addThousands = %q", got)

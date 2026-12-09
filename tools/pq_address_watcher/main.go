@@ -17,7 +17,7 @@ import (
 
 func main() {
 	configPath := flag.String("config", "config.json", "path to the JSON config file")
-	watchlistPath := flag.String("watchlist", "watchlist.txt", "path to the address watchlist")
+	watchlistPath := flag.String("watchlist", "watchlist.csv", "path to the address watchlist")
 	health := flag.Bool("health", false, "check local progress and exit")
 	ping := flag.Bool("ping-webhook", false, "send a TEST message to the configured webhook and exit")
 	flag.Parse()
@@ -70,8 +70,8 @@ func main() {
 		logger.Printf("zmq_endpoint is empty; relying on block scanning only")
 	}
 
-	logger.Printf("starting: node=%s watchlist=%d addresses version=%s min_trx=%s TRX zmq=%s",
-		cfg.NodeHTTP, wl.Len(), wl.Version(), cfg.MinTRX, orDisabled(cfg.ZMQEndpoint))
+	logger.Printf("starting: node=%s watchlist=%d addresses version=%s usdt_contract=%s zmq=%s",
+		cfg.NodeHTTP, wl.Len(), wl.Version(), cfg.USDTContract, orDisabled(cfg.ZMQEndpoint))
 	scanner.Run(ctx)
 	logger.Printf("stopped")
 }
@@ -89,10 +89,10 @@ func runPingWebhook(cfg *Config, wl *Watchlist) int {
 	text := fmt.Sprintf(":test_tube: *TEST ONLY — pq-address-watcher connectivity check*\n"+
 		"> watchlist: %d addresses (version %s)\n"+
 		"> node: %s\n"+
-		"> alert rule: TRX transfers at or above %s TRX (per-address overrides apply), "+
+		"> alert rule: outgoing TRX and USDT at each address's own thresholds, "+
 		"plus every account permission update\n"+
 		"> no account activity is implied; this message only verifies webhook delivery.",
-		wl.Len(), wl.Version(), cfg.NodeHTTP, cfg.MinTRX)
+		wl.Len(), wl.Version(), cfg.NodeHTTP)
 
 	client := &http.Client{Timeout: cfg.WebhookTimeout()}
 	err := SendWebhook(context.Background(), client, cfg.WebhookURL, map[string]string{"text": text})

@@ -5,7 +5,7 @@ import (
 	"log"
 )
 
-// Pipeline applies the watchlist, thresholds and notification dedupe to an
+// Pipeline applies the watchlist thresholds and notification dedupe to an
 // activity found by either the realtime subscriber or the block scanner.
 type Pipeline struct {
 	cfg      *Config
@@ -26,19 +26,22 @@ func (p *Pipeline) Handle(a Activity) error {
 	if !ok {
 		return nil
 	}
-	a.Label = entry.Label
 
-	minSun := p.cfg.MinTRXSun
-	if entry.MinTRXSun != nil {
-		minSun = *entry.MinTRXSun
+	switch a.Kind {
+	case KindTRXTransfer:
+		if a.AmountSun < entry.MinTRXSun {
+			p.log.Printf("suppressed %s from %s (below min_trx=%s, amount=%s) tx=%s block=%d",
+				a.Kind, a.Owner, formatTRX(entry.MinTRXSun), activityAmountText(a), a.TxID, a.BlockNum)
+			return nil
+		}
+	case KindUSDTTransfer:
+		if a.AmountUSDT < entry.MinUSDTRaw {
+			p.log.Printf("suppressed %s from %s (below min_usdt=%s, amount=%s) tx=%s block=%d",
+				a.Kind, a.Owner, formatUSDT(entry.MinUSDTRaw), activityAmountText(a), a.TxID, a.BlockNum)
+			return nil
+		}
 	}
-	if a.Kind == KindTRXTransfer && a.AmountSun < minSun {
-		// Below-threshold transfers are kept as a local record.
-		p.log.Printf("suppressed %s from %s (below min_trx=%s, amount=%s) tx=%s block=%d",
-			a.Kind, a.Owner, formatTRX(minSun), activityAmountText(a), a.TxID, a.BlockNum)
-		return nil
-	}
-	if !shouldNotify(a, minSun) {
+	if !shouldNotify(a, entry) {
 		return nil
 	}
 

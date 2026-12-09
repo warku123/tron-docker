@@ -17,10 +17,11 @@ import (
 type fakeChain struct {
 	mu     sync.Mutex
 	blocks map[int64]*Block
+	infos  map[string]*TransactionInfo
 }
 
 func newFakeChain() *fakeChain {
-	return &fakeChain{blocks: map[int64]*Block{}}
+	return &fakeChain{blocks: map[int64]*Block{}, infos: map[string]*TransactionInfo{}}
 }
 
 func (f *fakeChain) put(blocks ...*Block) {
@@ -63,6 +64,16 @@ func (f *fakeChain) BlockByNum(ctx context.Context, num int64) (*Block, error) {
 		return nil, ErrBlockNotFound
 	}
 	return b, nil
+}
+
+func (f *fakeChain) TransactionInfo(ctx context.Context, txID string) (*TransactionInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	info, ok := f.infos[txID]
+	if !ok {
+		return nil, ErrTransactionInfoNotFound
+	}
+	return info, nil
 }
 
 func fakeHash(num int64, fork string) string {
@@ -117,12 +128,31 @@ func permissionUpdate(txID string) Transaction {
 	return tx
 }
 
-func newTestScanner(t *testing.T, chain *fakeChain, store *Store, cfg *Config) *Scanner {
+func smartContractCall(txID, ownerHex, contractHex string) Transaction {
+	value, _ := json.Marshal(map[string]any{
+		"owner_address":    ownerHex,
+		"contract_address": contractHex,
+		"call_value":       0,
+	})
+	tx := Transaction{TxID: txID}
+	tx.Ret = []Ret{{ContractRet: "SUCCESS"}}
+	tx.RawData.Contract = []Contract{{
+		Type:      "TriggerSmartContract",
+		Parameter: Parameter{Value: value},
+	}}
+	return tx
+}
+
+func newTestScannerWithWatchlist(t *testing.T, chain *fakeChain, store *Store, cfg *Config, wl *Watchlist) *Scanner {
 	t.Helper()
-	wl := testWatchlist(t)
 	notifier := NewNotifier(cfg, store, log.New(io.Discard, "", 0))
 	pipe := NewPipeline(cfg, wl, store, notifier, log.New(io.Discard, "", 0))
 	return NewScanner(cfg, chain, wl, store, pipe, log.New(io.Discard, "", 0))
+}
+
+func newTestScanner(t *testing.T, chain *fakeChain, store *Store, cfg *Config) *Scanner {
+	t.Helper()
+	return newTestScannerWithWatchlist(t, chain, store, cfg, testWatchlist(t))
 }
 
 func scanUntilCaughtUp(t *testing.T, scanner *Scanner) {
@@ -145,7 +175,7 @@ func TestScannerStartsAtHeadAndProcessesCurrentBlock(t *testing.T) {
 		100: trxTransfer("tx-head", 500_000_000),
 	})...)
 
-	cfg := &Config{MinTRXSun: 100_000_000, PollIntervalSeconds: 1}
+	cfg := &Config{PollIntervalSeconds: 1}
 	store := testStore(t)
 	scanner := newTestScanner(t, chain, store, cfg)
 
@@ -168,13 +198,14 @@ func TestScannerBackfillsGapAndAppliesThreshold(t *testing.T) {
 		107: trxTransfer("tx-large", 200_000_000),
 	})...)
 
-	cfg := &Config{MinTRXSun: 100_000_000, PollIntervalSeconds: 1}
+	cfg := &Config{PollIntervalSeconds: 1}
 	store := testStore(t)
 	if err := store.SetCursor(104, fakeHash(104, "A"), []BlockRef{{Num: 104, Hash: fakeHash(104, "A")}}, 120); err != nil {
 		t.Fatal(err)
 	}
 
-	scanner := newTestScanner(t, chain, store, cfg)
+	wl := testWatchlistWith(t, "100", "0")
+	scanner := newTestScannerWithWatchlist(t, chain, store, cfg, wl)
 	scanUntilCaughtUp(t, scanner)
 
 	if num, _, _ := store.Cursor(); num != 120 {
@@ -192,7 +223,7 @@ func TestScannerAlertsPermissionUpdateBelowThreshold(t *testing.T) {
 		50: permissionUpdate("tx-perm"),
 	})...)
 
-	cfg := &Config{MinTRXSun: 1_000_000_000, PollIntervalSeconds: 1}
+	cfg := &Config{PollIntervalSeconds: 1}
 	store := testStore(t)
 	scanner := newTestScanner(t, chain, store, cfg)
 	scanUntilCaughtUp(t, scanner)
@@ -203,13 +234,43 @@ func TestScannerAlertsPermissionUpdateBelowThreshold(t *testing.T) {
 	}
 }
 
+func TestScannerAlertsUSDTTransfer(t *testing.T) {
+	chain := newFakeChain()
+	chain.put(makeChain(1, 50, "A", "A", map[int64]Transaction{
+		50: smartContractCall("tx-usdt", testHexB, testHexA),
+	})...)
+	chain.infos["tx-usdt"] = &TransactionInfo{
+		ID: "tx-usdt",
+		Log: []Log{
+			usdtLog(testHexB, testHexA, 1_500_000),
+		},
+	}
+
+	cfg := &Config{PollIntervalSeconds: 1, USDTContract: DefaultUSDTContract}
+	store := testStore(t)
+	wl := testWatchlistWith(t, "1000", "1")
+	scanner := newTestScannerWithWatchlist(t, chain, store, cfg, wl)
+	scanUntilCaughtUp(t, scanner)
+
+	notified := store.Snapshot().Notified
+	if len(notified) != 1 {
+		t.Fatalf("notified = %+v, want one USDT alert", notified)
+	}
+	if notified[0].Kind != KindUSDTTransfer || notified[0].AmountSun != 0 || notified[0].TxID != "tx-usdt" {
+		t.Fatalf("unexpected USDT alert: %+v", notified[0])
+	}
+	if pending, _ := store.Stats(); pending != 1 {
+		t.Fatalf("pending = %d, want 1", pending)
+	}
+}
+
 func TestScannerDetectsSameHeightFork(t *testing.T) {
 	chain := newFakeChain()
 	chain.put(makeChain(1, 10, "A", "A", map[int64]Transaction{
 		10: trxTransfer("tx-fork", 500_000_000),
 	})...)
 
-	cfg := &Config{MinTRXSun: 100_000_000, PollIntervalSeconds: 1}
+	cfg := &Config{PollIntervalSeconds: 1}
 	store := testStore(t)
 	scanner := newTestScanner(t, chain, store, cfg)
 	scanUntilCaughtUp(t, scanner)
@@ -233,7 +294,7 @@ func TestScannerCorrectsRealtimeAlertAboveCursor(t *testing.T) {
 	chain := newFakeChain()
 	chain.put(makeChain(1, 10, "A", "A", nil)...)
 
-	cfg := &Config{MinTRXSun: 100_000_000, PollIntervalSeconds: 1}
+	cfg := &Config{PollIntervalSeconds: 1}
 	store := testStore(t)
 	if err := store.SetCursor(8, fakeHash(8, "A"), []BlockRef{{Num: 8, Hash: fakeHash(8, "A")}}, 10); err != nil {
 		t.Fatal(err)
@@ -285,7 +346,7 @@ func TestScannerDoesNotAdvanceCursorWhenAlertCannotPersist(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg := &Config{MinTRXSun: 100_000_000, PollIntervalSeconds: 1}
+	cfg := &Config{PollIntervalSeconds: 1}
 	scanner := newTestScanner(t, chain, store, cfg)
 	if _, err := scanner.Step(context.Background()); err == nil {
 		t.Fatal("expected the alert persistence to fail")
@@ -303,7 +364,7 @@ func TestScannerRewindsForkAndCorrectsDroppedAlert(t *testing.T) {
 	chain := newFakeChain()
 	chain.put(makeChain(1, 10, "A", "A", map[int64]Transaction{10: oldTx})...)
 
-	cfg := &Config{MinTRXSun: 100_000_000, PollIntervalSeconds: 1}
+	cfg := &Config{PollIntervalSeconds: 1}
 	store := testStore(t)
 
 	oldKey := activityKey("tx-old", 0, fakeHash(10, "A"))
@@ -344,7 +405,7 @@ func TestScannerKeepsAlertsWhenTransactionSurvivesReorg(t *testing.T) {
 	chain := newFakeChain()
 	chain.put(makeChain(1, 10, "A", "A", map[int64]Transaction{10: tx})...)
 
-	cfg := &Config{MinTRXSun: 100_000_000, PollIntervalSeconds: 1}
+	cfg := &Config{PollIntervalSeconds: 1}
 	store := testStore(t)
 	key := activityKey("tx-kept", 0, fakeHash(10, "A"))
 	if _, err := store.EnqueueAlert(Activity{

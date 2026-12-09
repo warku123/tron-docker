@@ -10,10 +10,12 @@ import (
 
 const (
 	KindTRXTransfer      = "trx_transfer"
+	KindUSDTTransfer     = "usdt_transfer"
 	KindPermissionUpdate = "permission_update"
 )
 
-// Activity is one matched transaction contract belonging to a watched address.
+// Activity is one matched transaction or contract log belonging to a watched
+// address.
 type Activity struct {
 	Key           string
 	TxID          string
@@ -22,11 +24,11 @@ type Activity struct {
 	BlockHash     string
 	BlockTimeMS   int64
 	Owner         string
-	Label         string
 	To            string
 	ContractType  string
 	Kind          string
-	AmountSun     int64
+	AmountSun     int64 // TRX amount in SUN
+	AmountUSDT    int64 // USDT amount in six-decimal raw units
 	Result        string
 	Source        string
 }
@@ -45,10 +47,9 @@ type ownerOnlyValue struct {
 	OwnerAddress string `json:"owner_address"`
 }
 
-// blockActivities returns the watched-address contracts the watcher reports:
-// outgoing TRX transfers and account permission updates. Every other contract
-// type (TRC10, TRC20/USDT calls, staking, voting, ...) is deliberately ignored
-// so exchange hot wallets cannot flood the on-call channel.
+// blockActivities returns the watched-address contracts the watcher reports
+// directly from the block body: outgoing TRX transfers and account permission
+// updates. USDT transfers need transaction logs and are handled separately.
 func blockActivities(b *Block, wl *Watchlist) []Activity {
 	var out []Activity
 	for _, tx := range b.Transactions {
@@ -118,12 +119,14 @@ func toBase58(hexAddr string) string {
 	return addr
 }
 
-// shouldNotify applies the transfer threshold. Permission updates are always
-// reported, because they can hand control of the account to another key.
-func shouldNotify(a Activity, minSun int64) bool {
+// shouldNotify applies the per-address thresholds. Permission updates are
+// always reported, because they can hand control of the account to another key.
+func shouldNotify(a Activity, entry WatchEntry) bool {
 	switch a.Kind {
 	case KindTRXTransfer:
-		return a.AmountSun >= minSun
+		return a.AmountSun >= entry.MinTRXSun
+	case KindUSDTTransfer:
+		return a.AmountUSDT >= entry.MinUSDTRaw
 	case KindPermissionUpdate:
 		return true
 	default:
@@ -132,16 +135,22 @@ func shouldNotify(a Activity, minSun int64) bool {
 }
 
 func activityAmountText(a Activity) string {
-	if a.Kind == KindTRXTransfer {
+	switch a.Kind {
+	case KindTRXTransfer:
 		return formatTRX(a.AmountSun) + " TRX"
+	case KindUSDTTransfer:
+		return formatUSDT(a.AmountUSDT) + " USDT"
+	default:
+		return "-"
 	}
-	return "-"
 }
 
 func kindLabel(a Activity) string {
 	switch a.Kind {
 	case KindTRXTransfer:
 		return "TRX transfer"
+	case KindUSDTTransfer:
+		return "USDT transfer"
 	case KindPermissionUpdate:
 		return "account permission update"
 	default:
@@ -154,17 +163,18 @@ func formatAlert(a Activity) string {
 	switch a.Kind {
 	case KindPermissionUpdate:
 		b.WriteString(":warning: *PQ candidate permission change (packed, not solidified)*\n")
+	case KindUSDTTransfer:
+		b.WriteString(":rotating_light: *PQ candidate USDT transfer (packed, not solidified)*\n")
 	default:
 		b.WriteString(":rotating_light: *PQ candidate TRX transfer (packed, not solidified)*\n")
 	}
-	fmt.Fprintf(&b, "> address: `%s`", a.Owner)
-	if a.Label != "" {
-		fmt.Fprintf(&b, " (%s)", a.Label)
-	}
-	b.WriteString("\n")
+	fmt.Fprintf(&b, "> address: `%s`\n", a.Owner)
 	fmt.Fprintf(&b, "> activity: %s\n", kindLabel(a))
-	if a.Kind == KindTRXTransfer {
+	switch a.Kind {
+	case KindTRXTransfer:
 		fmt.Fprintf(&b, "> amount: %s TRX\n", formatTRX(a.AmountSun))
+	case KindUSDTTransfer:
+		fmt.Fprintf(&b, "> amount: %s USDT\n", formatUSDT(a.AmountUSDT))
 	}
 	if a.To != "" {
 		fmt.Fprintf(&b, "> counterparty: `%s`\n", a.To)
@@ -189,6 +199,9 @@ func phoneAlertText(a Activity) string {
 	case KindTRXTransfer:
 		return fmt.Sprintf("PQ ALERT: %s sent %s TRX at block %d. Tx %s.",
 			a.Owner, formatTRX(a.AmountSun), a.BlockNum, a.TxID)
+	case KindUSDTTransfer:
+		return fmt.Sprintf("PQ ALERT: %s sent %s USDT at block %d. Tx %s.",
+			a.Owner, formatUSDT(a.AmountUSDT), a.BlockNum, a.TxID)
 	case KindPermissionUpdate:
 		return fmt.Sprintf("PQ ALERT: %s submitted an account permission update at block %d. Tx %s.",
 			a.Owner, a.BlockNum, a.TxID)
@@ -215,12 +228,20 @@ func formatCorrectionPhone(rec NotifiedRecord) string {
 }
 
 func formatTRX(sun int64) string {
-	negative := sun < 0
+	return formatDecimal6(sun)
+}
+
+func formatUSDT(raw int64) string {
+	return formatDecimal6(raw)
+}
+
+func formatDecimal6(value int64) string {
+	negative := value < 0
 	if negative {
-		sun = -sun
+		value = -value
 	}
-	whole := sun / 1_000_000
-	frac := sun % 1_000_000
+	whole := value / 1_000_000
+	frac := value % 1_000_000
 	out := addThousands(strconv.FormatInt(whole, 10))
 	if frac > 0 {
 		f := fmt.Sprintf("%06d", frac)

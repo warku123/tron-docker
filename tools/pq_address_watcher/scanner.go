@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -11,6 +14,7 @@ import (
 type BlockSource interface {
 	NowBlock(ctx context.Context) (*Block, error)
 	BlockByNum(ctx context.Context, num int64) (*Block, error)
+	TransactionInfo(ctx context.Context, txID string) (*TransactionInfo, error)
 }
 
 type recheckState struct {
@@ -122,7 +126,7 @@ func (s *Scanner) Step(ctx context.Context) (bool, error) {
 		return false, s.handleReorg(ctx, head.Number())
 	}
 
-	if err := s.processBlock(block); err != nil {
+	if err := s.processBlock(ctx, block); err != nil {
 		return false, err
 	}
 
@@ -193,7 +197,7 @@ func (s *Scanner) init(ctx context.Context) error {
 	return nil
 }
 
-func (s *Scanner) processBlock(b *Block) error {
+func (s *Scanner) processBlock(ctx context.Context, b *Block) error {
 	// Reconcile realtime alerts for this height before adding new ones. A
 	// realtime alert can name a block that the scanner never saw because the
 	// node switched forks while the scanner was behind.
@@ -201,6 +205,11 @@ func (s *Scanner) processBlock(b *Block) error {
 		return err
 	}
 	activities := blockActivities(b, s.wl)
+	usdt, err := s.usdtActivities(ctx, b)
+	if err != nil {
+		return err
+	}
+	activities = append(activities, usdt...)
 	for _, a := range activities {
 		if s.recheck != nil {
 			s.recheck.seen[a.Key] = struct{}{}
@@ -211,6 +220,125 @@ func (s *Scanner) processBlock(b *Block) error {
 		}
 	}
 	return nil
+}
+
+// usdtActivities fetches transaction info only for watched addresses that
+// initiate a contract call, then decodes USDT Transfer logs. Calling
+// gettransactioninfobyid for every contract call in every block would be far
+// too expensive; the watchlist makes the candidate set tiny.
+func (s *Scanner) usdtActivities(ctx context.Context, b *Block) ([]Activity, error) {
+	var out []Activity
+	for _, tx := range b.Transactions {
+		owner, ok := transactionOwner(tx)
+		if !ok {
+			continue
+		}
+		if _, watched := s.wl.Lookup(owner); !watched {
+			continue
+		}
+		if !hasSmartContractCall(tx) {
+			continue
+		}
+		info, err := s.src.TransactionInfo(ctx, tx.TxID)
+		if err != nil {
+			return nil, fmt.Errorf("transaction info %s: %w", tx.TxID, err)
+		}
+		for li, lg := range info.Log {
+			a, ok := usdtActivityFromLog(tx, lg, li, b, s.cfg.USDTContract)
+			if !ok {
+				continue
+			}
+			if _, watched := s.wl.Lookup(a.Owner); !watched {
+				continue
+			}
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func transactionOwner(tx Transaction) (string, bool) {
+	for _, c := range tx.RawData.Contract {
+		var value ownerOnlyValue
+		if err := json.Unmarshal(c.Parameter.Value, &value); err != nil {
+			continue
+		}
+		if value.OwnerAddress == "" {
+			continue
+		}
+		owner, err := HexAddressToBase58(value.OwnerAddress)
+		if err != nil {
+			continue
+		}
+		return owner, true
+	}
+	return "", false
+}
+
+func hasSmartContractCall(tx Transaction) bool {
+	for _, c := range tx.RawData.Contract {
+		if ContractTypeName(c) == "TriggerSmartContract" {
+			return true
+		}
+	}
+	return false
+}
+
+const usdtTransferTopic = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+
+func usdtActivityFromLog(tx Transaction, lg Log, index int, b *Block, contract string) (Activity, bool) {
+	logContract, err := LogAddressToBase58(lg.Address)
+	if err != nil || logContract != contract {
+		return Activity{}, false
+	}
+	if len(lg.Topics) < 3 || !strings.EqualFold(trimHexPrefix(lg.Topics[0]), usdtTransferTopic) {
+		return Activity{}, false
+	}
+	from, err := TopicAddressToBase58(lg.Topics[1])
+	if err != nil {
+		return Activity{}, false
+	}
+	to, err := TopicAddressToBase58(lg.Topics[2])
+	if err != nil {
+		return Activity{}, false
+	}
+	amount, err := parseHexAmount(lg.Data)
+	if err != nil {
+		return Activity{}, false
+	}
+	return Activity{
+		Key:          fmt.Sprintf("%s:usdt:%d:%s", tx.TxID, index, b.BlockID),
+		TxID:         tx.TxID,
+		BlockNum:     b.Number(),
+		BlockHash:    b.BlockID,
+		BlockTimeMS:  b.TimestampMS(),
+		Owner:        from,
+		To:           to,
+		ContractType: "TriggerSmartContract",
+		Kind:         KindUSDTTransfer,
+		AmountUSDT:   amount,
+		Result:       tx.Result(),
+		Source:       "scan",
+	}, true
+}
+
+func trimHexPrefix(s string) string {
+	return strings.TrimPrefix(strings.TrimPrefix(s, "0x"), "0X")
+}
+
+func parseHexAmount(raw string) (int64, error) {
+	s := trimHexPrefix(strings.TrimSpace(raw))
+	if s == "" {
+		return 0, fmt.Errorf("empty amount")
+	}
+	value, err := strconv.ParseUint(s, 16, 64)
+	if err != nil {
+		return 0, err
+	}
+	if value > uint64(1<<63-1) {
+		return 0, fmt.Errorf("amount overflows int64")
+	}
+	return int64(value), nil
 }
 
 func (s *Scanner) reconcileBlockAlerts(b *Block) error {

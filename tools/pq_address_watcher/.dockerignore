@@ -3,3 +3,4 @@ logs/
 config.json
 watchlist.txt
 pq_address_watcher
+watchlist.csv

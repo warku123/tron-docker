@@ -4,3 +4,4 @@ data/
 logs/
 *.log
 pq_address_watcher
+watchlist.csv

@@ -37,7 +37,7 @@ func TestParseTRXToSun(t *testing.T) {
 }
 
 func TestConfigDefaultsAndValidation(t *testing.T) {
-	cfg := &Config{WebhookURL: "https://example.com/hook", MinTRX: "100"}
+	cfg := &Config{WebhookURL: "https://example.com/hook"}
 	cfg.applyDefaults()
 	if err := cfg.validate(); err != nil {
 		t.Fatalf("defaults should validate: %v", err)
@@ -48,16 +48,25 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	if cfg.NodeTimeoutSecs != 15 {
 		t.Fatalf("node timeout default = %d, want 15", cfg.NodeTimeoutSecs)
 	}
+	if cfg.USDTContract != DefaultUSDTContract {
+		t.Fatalf("usdt_contract default = %q", cfg.USDTContract)
+	}
 
-	bad := &Config{WebhookURL: "ftp://example.com/hook", MinTRX: "1"}
+	bad := &Config{WebhookURL: "ftp://example.com/hook"}
 	bad.applyDefaults()
 	if err := bad.validate(); err == nil {
 		t.Fatal("expected a non-http webhook to be rejected")
 	}
 
-	bad = &Config{WebhookURL: "https://example.com/hook", MinTRX: "1", ZMQEndpoint: "127.0.0.1:5555"}
+	bad = &Config{WebhookURL: "https://example.com/hook", ZMQEndpoint: "127.0.0.1:5555"}
 	bad.applyDefaults()
 	if err := bad.validate(); err == nil {
 		t.Fatal("expected a malformed zmq endpoint to be rejected")
+	}
+
+	bad = &Config{WebhookURL: "https://example.com/hook", USDTContract: "not-an-address"}
+	bad.applyDefaults()
+	if err := bad.validate(); err == nil {
+		t.Fatal("expected a malformed usdt_contract to be rejected")
 	}
 }
