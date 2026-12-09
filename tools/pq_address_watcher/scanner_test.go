@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 )
@@ -104,12 +106,37 @@ func trxTransfer(txID string, amountSun int64) Transaction {
 	return tx
 }
 
+func permissionUpdate(txID string) Transaction {
+	value, _ := json.Marshal(map[string]any{"owner_address": testHexA})
+	tx := Transaction{TxID: txID}
+	tx.Ret = []Ret{{ContractRet: "SUCCESS"}}
+	tx.RawData.Contract = []Contract{{
+		Type:      "AccountPermissionUpdateContract",
+		Parameter: Parameter{Value: value},
+	}}
+	return tx
+}
+
 func newTestScanner(t *testing.T, chain *fakeChain, store *Store, cfg *Config) *Scanner {
 	t.Helper()
 	wl := testWatchlist(t)
 	notifier := NewNotifier(cfg, store, log.New(io.Discard, "", 0))
 	pipe := NewPipeline(cfg, wl, store, notifier, log.New(io.Discard, "", 0))
 	return NewScanner(cfg, chain, wl, store, pipe, log.New(io.Discard, "", 0))
+}
+
+func scanUntilCaughtUp(t *testing.T, scanner *Scanner) {
+	t.Helper()
+	for i := 0; i < 400; i++ {
+		caughtUp, err := scanner.Step(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if caughtUp {
+			return
+		}
+	}
+	t.Fatal("scanner did not catch up")
 }
 
 func TestScannerStartsAtHeadAndProcessesCurrentBlock(t *testing.T) {
@@ -143,21 +170,12 @@ func TestScannerBackfillsGapAndAppliesThreshold(t *testing.T) {
 
 	cfg := &Config{MinTRXSun: 100_000_000, PollIntervalSeconds: 1}
 	store := testStore(t)
-	if err := store.SetCursor(104, fakeHash(104, "A"), []BlockRef{{Num: 104, Hash: fakeHash(104, "A")}}); err != nil {
+	if err := store.SetCursor(104, fakeHash(104, "A"), []BlockRef{{Num: 104, Hash: fakeHash(104, "A")}}, 120); err != nil {
 		t.Fatal(err)
 	}
 
 	scanner := newTestScanner(t, chain, store, cfg)
-	deadline := 200
-	for i := 0; i < deadline; i++ {
-		caughtUp, err := scanner.Step(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if caughtUp {
-			break
-		}
-	}
+	scanUntilCaughtUp(t, scanner)
 
 	if num, _, _ := store.Cursor(); num != 120 {
 		t.Fatalf("cursor = %d, want 120", num)
@@ -165,6 +183,118 @@ func TestScannerBackfillsGapAndAppliesThreshold(t *testing.T) {
 	pending, _ := store.Stats()
 	if pending != 1 {
 		t.Fatalf("pending = %d, want only the large transfer", pending)
+	}
+}
+
+func TestScannerAlertsPermissionUpdateBelowThreshold(t *testing.T) {
+	chain := newFakeChain()
+	chain.put(makeChain(1, 50, "A", "A", map[int64]Transaction{
+		50: permissionUpdate("tx-perm"),
+	})...)
+
+	cfg := &Config{MinTRXSun: 1_000_000_000, PollIntervalSeconds: 1}
+	store := testStore(t)
+	scanner := newTestScanner(t, chain, store, cfg)
+	scanUntilCaughtUp(t, scanner)
+
+	notified := store.Snapshot().Notified
+	if len(notified) != 1 || notified[0].Kind != KindPermissionUpdate {
+		t.Fatalf("permission update not alerted: %+v", notified)
+	}
+}
+
+func TestScannerDetectsSameHeightFork(t *testing.T) {
+	chain := newFakeChain()
+	chain.put(makeChain(1, 10, "A", "A", map[int64]Transaction{
+		10: trxTransfer("tx-fork", 500_000_000),
+	})...)
+
+	cfg := &Config{MinTRXSun: 100_000_000, PollIntervalSeconds: 1}
+	store := testStore(t)
+	scanner := newTestScanner(t, chain, store, cfg)
+	scanUntilCaughtUp(t, scanner)
+	if pending, _ := store.Stats(); pending != 1 {
+		t.Fatalf("pending = %d, want the original alert", pending)
+	}
+
+	// Same height, different block hash, and the transaction is gone.
+	chain.replace(makeBlock(10, "B", "A"))
+	scanUntilCaughtUp(t, scanner)
+
+	if num, hash, _ := store.Cursor(); num != 10 || hash != fakeHash(10, "B") {
+		t.Fatalf("cursor = %d/%s, want 10/%s", num, hash, fakeHash(10, "B"))
+	}
+	if corrections := countCorrections(store); corrections != 1 {
+		t.Fatalf("corrections = %d, want 1", corrections)
+	}
+}
+
+func TestScannerCorrectsRealtimeAlertAboveCursor(t *testing.T) {
+	chain := newFakeChain()
+	chain.put(makeChain(1, 10, "A", "A", nil)...)
+
+	cfg := &Config{MinTRXSun: 100_000_000, PollIntervalSeconds: 1}
+	store := testStore(t)
+	if err := store.SetCursor(8, fakeHash(8, "A"), []BlockRef{{Num: 8, Hash: fakeHash(8, "A")}}, 10); err != nil {
+		t.Fatal(err)
+	}
+	// A realtime event reported block 10 on fork A, but the scanner never saw
+	// that block; the node then switched to fork B above the scan cursor.
+	if _, err := store.EnqueueAlert(Activity{
+		Key:       activityKey("tx-rt", 0, fakeHash(10, "A")),
+		TxID:      "tx-rt",
+		BlockNum:  10,
+		BlockHash: fakeHash(10, "A"),
+		Owner:     testAddrA,
+		Kind:      KindTRXTransfer,
+		AmountSun: 500_000_000,
+	}, "alert", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	chain.replace(makeBlock(9, "B", "A"))
+	chain.replace(makeChain(10, 12, "B", "B", nil)...)
+
+	scanner := newTestScanner(t, chain, store, cfg)
+	scanUntilCaughtUp(t, scanner)
+
+	if corrections := countCorrections(store); corrections != 1 {
+		t.Fatalf("corrections = %d, want 1 for the realtime-only alert", corrections)
+	}
+	if !store.Snapshot().Notified[0].Corrected {
+		t.Fatal("realtime alert should be marked corrected")
+	}
+}
+
+func TestScannerDoesNotAdvanceCursorWhenAlertCannotPersist(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	store, err := OpenStore(statePath, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain := newFakeChain()
+	chain.put(makeChain(1, 100, "A", "A", map[int64]Transaction{
+		100: trxTransfer("tx-blocked", 500_000_000),
+	})...)
+	if err := store.SetCursor(99, fakeHash(99, "A"), []BlockRef{{Num: 99, Hash: fakeHash(99, "A")}}, 100); err != nil {
+		t.Fatal(err)
+	}
+	// Force saveAlertsLocked to fail even when the test runs as root.
+	if err := os.MkdirAll(filepath.Join(statePath, "blocker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &Config{MinTRXSun: 100_000_000, PollIntervalSeconds: 1}
+	scanner := newTestScanner(t, chain, store, cfg)
+	if _, err := scanner.Step(context.Background()); err == nil {
+		t.Fatal("expected the alert persistence to fail")
+	}
+	if num, _, _ := store.Cursor(); num != 99 {
+		t.Fatalf("cursor = %d, want 99 (block must be retried)", num)
+	}
+	if scanner.cursor != 99 {
+		t.Fatalf("in-memory cursor = %d, want 99", scanner.cursor)
 	}
 }
 
@@ -177,17 +307,17 @@ func TestScannerRewindsForkAndCorrectsDroppedAlert(t *testing.T) {
 	store := testStore(t)
 
 	oldKey := activityKey("tx-old", 0, fakeHash(10, "A"))
-	if !store.EnqueueAlert(Activity{
+	if _, err := store.EnqueueAlert(Activity{
 		Key: oldKey, TxID: "tx-old", BlockNum: 10, BlockHash: fakeHash(10, "A"),
 		Owner: testAddrA, Kind: KindTRXTransfer, AmountSun: 500_000_000,
-	}, "alert", "") {
-		t.Fatal("seed alert was not queued")
+	}, "alert", ""); err != nil {
+		t.Fatal(err)
 	}
 	if err := store.SetCursor(10, fakeHash(10, "A"), []BlockRef{
 		{Num: 8, Hash: fakeHash(8, "A")},
 		{Num: 9, Hash: fakeHash(9, "A")},
 		{Num: 10, Hash: fakeHash(10, "A")},
-	}); err != nil {
+	}, 10); err != nil {
 		t.Fatal(err)
 	}
 
@@ -196,30 +326,15 @@ func TestScannerRewindsForkAndCorrectsDroppedAlert(t *testing.T) {
 	chain.replace(makeChain(10, 12, "B", "B", nil)...)
 
 	scanner := newTestScanner(t, chain, store, cfg)
-	for i := 0; i < 200; i++ {
-		caughtUp, err := scanner.Step(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if caughtUp {
-			break
-		}
-	}
+	scanUntilCaughtUp(t, scanner)
 
 	if num, hash, _ := store.Cursor(); num != 12 || hash != fakeHash(12, "B") {
 		t.Fatalf("cursor = %d/%s, want 12/%s", num, hash, fakeHash(12, "B"))
 	}
-	st := store.Snapshot()
-	var corrections int
-	for _, p := range st.Outbox {
-		if p.Kind == "correction" {
-			corrections++
-		}
+	if corrections := countCorrections(store); corrections != 1 {
+		t.Fatalf("corrections = %d, want 1 (outbox=%+v)", corrections, store.Snapshot().Outbox)
 	}
-	if corrections != 1 {
-		t.Fatalf("corrections = %d, want 1 (outbox=%+v)", corrections, st.Outbox)
-	}
-	if !st.Notified[0].Corrected {
+	if !store.Snapshot().Notified[0].Corrected {
 		t.Fatal("notified record should be marked corrected")
 	}
 }
@@ -232,14 +347,16 @@ func TestScannerKeepsAlertsWhenTransactionSurvivesReorg(t *testing.T) {
 	cfg := &Config{MinTRXSun: 100_000_000, PollIntervalSeconds: 1}
 	store := testStore(t)
 	key := activityKey("tx-kept", 0, fakeHash(10, "A"))
-	store.EnqueueAlert(Activity{
+	if _, err := store.EnqueueAlert(Activity{
 		Key: key, TxID: "tx-kept", BlockNum: 10, BlockHash: fakeHash(10, "A"),
 		Owner: testAddrA, Kind: KindTRXTransfer, AmountSun: 500_000_000,
-	}, "alert", "")
+	}, "alert", ""); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.SetCursor(10, fakeHash(10, "A"), []BlockRef{
 		{Num: 9, Hash: fakeHash(9, "A")},
 		{Num: 10, Hash: fakeHash(10, "A")},
-	}); err != nil {
+	}, 10); err != nil {
 		t.Fatal(err)
 	}
 
@@ -248,18 +365,18 @@ func TestScannerKeepsAlertsWhenTransactionSurvivesReorg(t *testing.T) {
 	chain.replace(makeChain(10, 11, "B", "B", map[int64]Transaction{10: tx})...)
 
 	scanner := newTestScanner(t, chain, store, cfg)
-	for i := 0; i < 200; i++ {
-		caughtUp, err := scanner.Step(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if caughtUp {
-			break
-		}
+	scanUntilCaughtUp(t, scanner)
+	if corrections := countCorrections(store); corrections != 0 {
+		t.Fatalf("unexpected correction for a transaction that survived: %d", corrections)
 	}
+}
+
+func countCorrections(store *Store) int {
+	var n int
 	for _, p := range store.Snapshot().Outbox {
 		if p.Kind == "correction" {
-			t.Fatalf("unexpected correction for a transaction that survived: %+v", p)
+			n++
 		}
 	}
+	return n
 }

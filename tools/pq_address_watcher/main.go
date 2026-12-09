@@ -50,6 +50,9 @@ func main() {
 	if err != nil {
 		logger.Fatalf("state error: %v", err)
 	}
+	if err := store.SetWatchlist(wl.Version(), wl.Len()); err != nil {
+		logger.Printf("persist watchlist version: %v", err)
+	}
 
 	notifier := NewNotifier(cfg, store, logger)
 	pipe := NewPipeline(cfg, wl, store, notifier, logger)
@@ -86,7 +89,8 @@ func runPingWebhook(cfg *Config, wl *Watchlist) int {
 	text := fmt.Sprintf(":test_tube: *TEST ONLY — pq-address-watcher connectivity check*\n"+
 		"> watchlist: %d addresses (version %s)\n"+
 		"> node: %s\n"+
-		"> alert rule: TRX transfers at or above %s TRX\n"+
+		"> alert rule: TRX transfers at or above %s TRX (per-address overrides apply), "+
+		"plus every account permission update\n"+
 		"> no account activity is implied; this message only verifies webhook delivery.",
 		wl.Len(), wl.Version(), cfg.NodeHTTP, cfg.MinTRX)
 
@@ -148,25 +152,42 @@ func runHealth(configPath, watchlistPath string) int {
 	st := store.Snapshot()
 	pending, oldest := store.Stats()
 	now := time.Now().Unix()
-	stateAge := now - st.UpdatedAt
+	lastScan := st.LastScanAt
+	if lastScan == 0 {
+		lastScan = st.UpdatedAt
+	}
+	stateAge := now - lastScan
 	maxAge := int64(90)
 	if 30*cfg.PollIntervalSeconds > int(maxAge) {
 		maxAge = int64(30 * cfg.PollIntervalSeconds)
 	}
+	lag := int64(0)
+	if st.HeadBlockNum > 0 && st.LastBlockNum > 0 {
+		lag = st.HeadBlockNum - st.LastBlockNum
+	}
 
-	ok := st.LastBlockNum > 0 && stateAge <= maxAge
+	// A healthy watcher has a recent cursor update, a small lag and no
+	// long-stuck outbox. The state file's UpdatedAt is deliberately not used:
+	// webhook retries also touch it.
+	ok := st.LastBlockNum > 0 && stateAge <= maxAge && lag <= 120
 	if pending > 0 && oldest > 0 && now-oldest > 600 {
 		ok = false
 	}
 
 	out := map[string]any{
-		"ok":                  ok,
-		"last_block":          st.LastBlockNum,
-		"state_age_seconds":   stateAge,
-		"outbox":              pending,
-		"oldest_outbox_age_s": oldestAge(now, oldest),
-		"watchlist_addresses": wl.Len(),
-		"watchlist_version":   wl.Version(),
+		"ok":                     ok,
+		"last_block":             st.LastBlockNum,
+		"head_block":             st.HeadBlockNum,
+		"lag_blocks":             lag,
+		"last_scan_age_seconds":  stateAge,
+		"outbox":                 pending,
+		"oldest_outbox_age_s":    oldestAge(now, oldest),
+		"watchlist_addresses":    st.WatchlistCount,
+		"watchlist_version":      st.WatchlistVersion,
+		"watchlist_file_version": wl.Version(),
+		"watchlist_file_count":   wl.Len(),
+		"watchlist_reload_pending": st.WatchlistVersion != "" &&
+			st.WatchlistVersion != wl.Version(),
 	}
 	_ = json.NewEncoder(os.Stdout).Encode(out)
 	if ok {

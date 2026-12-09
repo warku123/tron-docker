@@ -48,9 +48,6 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	if cfg.NodeTimeoutSecs != 15 {
 		t.Fatalf("node timeout default = %d, want 15", cfg.NodeTimeoutSecs)
 	}
-	if !*cfg.NotifyContractCall || !*cfg.NotifyOtherActivity {
-		t.Fatal("activity switches should default to true")
-	}
 
 	bad := &Config{WebhookURL: "ftp://example.com/hook", MinTRX: "1"}
 	bad.applyDefaults()

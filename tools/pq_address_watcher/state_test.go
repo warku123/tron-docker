@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"log"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -20,11 +22,13 @@ func testStore(t *testing.T) *Store {
 func TestStoreDeduplicatesByKey(t *testing.T) {
 	s := testStore(t)
 	a := Activity{Key: "tx:0:hash", TxID: "tx", BlockNum: 1, BlockHash: "hash", Owner: "T", Kind: KindTRXTransfer}
-	if !s.EnqueueAlert(a, "text", "") {
-		t.Fatal("first alert should be queued")
+	queued, err := s.EnqueueAlert(a, "text", "")
+	if err != nil || !queued {
+		t.Fatalf("first alert should be queued (queued=%v err=%v)", queued, err)
 	}
-	if s.EnqueueAlert(a, "text", "") {
-		t.Fatal("duplicate alert should be suppressed")
+	queued, err = s.EnqueueAlert(a, "text", "")
+	if err != nil || queued {
+		t.Fatalf("duplicate alert should be suppressed (queued=%v err=%v)", queued, err)
 	}
 	pending, _ := s.Stats()
 	if pending != 1 {
@@ -35,12 +39,16 @@ func TestStoreDeduplicatesByKey(t *testing.T) {
 func TestStoreCorrectionOnlyOnce(t *testing.T) {
 	s := testStore(t)
 	a := Activity{Key: "tx:0:hash", TxID: "tx", BlockNum: 9, BlockHash: "hash"}
-	s.EnqueueAlert(a, "text", "")
-	if !s.EnqueueCorrection(a.Key, "correction", "") {
-		t.Fatal("first correction should be queued")
+	if _, err := s.EnqueueAlert(a, "text", ""); err != nil {
+		t.Fatal(err)
 	}
-	if s.EnqueueCorrection(a.Key, "correction", "") {
-		t.Fatal("second correction should be suppressed")
+	queued, err := s.EnqueueCorrection(a.Key, "correction", "")
+	if err != nil || !queued {
+		t.Fatalf("first correction should be queued (queued=%v err=%v)", queued, err)
+	}
+	queued, err = s.EnqueueCorrection(a.Key, "correction", "")
+	if err != nil || queued {
+		t.Fatalf("second correction should be suppressed (queued=%v err=%v)", queued, err)
 	}
 	if !s.NotifiedInRange(9, 9)[0].Corrected {
 		t.Fatal("record should be marked corrected")
@@ -50,7 +58,9 @@ func TestStoreCorrectionOnlyOnce(t *testing.T) {
 func TestStoreRetryBackoff(t *testing.T) {
 	s := testStore(t)
 	a := Activity{Key: "tx:0:hash", TxID: "tx", BlockNum: 1, BlockHash: "hash"}
-	s.EnqueueAlert(a, "text", "")
+	if _, err := s.EnqueueAlert(a, "text", ""); err != nil {
+		t.Fatal(err)
+	}
 	p := s.Due(time.Now().Unix(), 1)
 	if len(p) != 1 {
 		t.Fatal("expected one due notification")
@@ -77,8 +87,10 @@ func TestStorePersistsAcrossReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := Activity{Key: "tx:0:hash", TxID: "tx", BlockNum: 3, BlockHash: "hash"}
-	s.EnqueueAlert(a, "text", "")
-	if err := s.SetCursor(3, "hash", []BlockRef{{Num: 3, Hash: "hash"}}); err != nil {
+	if _, err := s.EnqueueAlert(a, "text", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetCursor(3, "hash", []BlockRef{{Num: 3, Hash: "hash"}}, 5); err != nil {
 		t.Fatal(err)
 	}
 
@@ -90,7 +102,72 @@ func TestStorePersistsAcrossReopen(t *testing.T) {
 	if num != 3 || hash != "hash" || len(recent) != 1 {
 		t.Fatalf("cursor not restored: %d %s %v", num, hash, recent)
 	}
-	if reopened.EnqueueAlert(a, "text", "") {
-		t.Fatal("dedupe index was not restored")
+	st := reopened.Snapshot()
+	if st.HeadBlockNum != 5 || st.LastScanAt == 0 {
+		t.Fatalf("progress not restored: %+v", st)
+	}
+	if queued, err := reopened.EnqueueAlert(a, "text", ""); err != nil || queued {
+		t.Fatalf("dedupe index was not restored (queued=%v err=%v)", queued, err)
+	}
+}
+
+func TestStoreWritesProgressSeparately(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	s, err := OpenStore(path, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetCursor(7, "hash", []BlockRef{{Num: 7, Hash: "hash"}}, 9); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "progress.json")); err != nil {
+		t.Fatalf("progress file missing: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("alert state should not be written for a cursor update, got err=%v", err)
+	}
+}
+
+func TestStoreRollsBackWhenAlertCannotBePersisted(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	s, err := OpenStore(path, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Make the alert file unwritable without relying on user permissions:
+	// rename(2) of a file over a non-empty directory fails even for root.
+	if err := os.MkdirAll(filepath.Join(path, "blocker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	queued, err := s.EnqueueAlert(Activity{
+		Key: "tx:0:hash", TxID: "tx", BlockNum: 1, BlockHash: "hash",
+		Owner: testAddrA, Kind: KindTRXTransfer, AmountSun: 200_000_000,
+	}, "text", "")
+	if err == nil || queued {
+		t.Fatalf("expected a persistence error, got queued=%v err=%v", queued, err)
+	}
+	if pending, _ := s.Stats(); pending != 0 {
+		t.Fatalf("pending = %d, want a rolled-back empty outbox", pending)
+	}
+	if len(s.Snapshot().Notified) != 0 {
+		t.Fatal("failed alert must not remain in the notified index")
+	}
+}
+
+func TestStoreRejectsWhenOutboxIsFull(t *testing.T) {
+	s := testStore(t)
+	s.st.Outbox = make([]Pending, maxOutbox)
+	queued, err := s.EnqueueAlert(Activity{
+		Key: "tx:0:hash", TxID: "tx", BlockNum: 1, BlockHash: "hash",
+		Owner: testAddrA, Kind: KindTRXTransfer, AmountSun: 200_000_000,
+	}, "text", "")
+	if queued || !errors.Is(err, ErrOutboxFull) {
+		t.Fatalf("expected ErrOutboxFull, got queued=%v err=%v", queued, err)
+	}
+	if len(s.Snapshot().Notified) != 0 {
+		t.Fatal("rejected alert must not be recorded")
 	}
 }

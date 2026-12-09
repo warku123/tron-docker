@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -11,10 +10,7 @@ import (
 
 const (
 	KindTRXTransfer      = "trx_transfer"
-	KindTRC10Transfer    = "trc10_transfer"
-	KindContractCall     = "contract_call"
 	KindPermissionUpdate = "permission_update"
-	KindOtherActivity    = "other_activity"
 )
 
 // Activity is one matched transaction contract belonging to a watched address.
@@ -31,8 +27,6 @@ type Activity struct {
 	ContractType  string
 	Kind          string
 	AmountSun     int64
-	AssetName     string
-	AssetAmount   int64
 	Result        string
 	Source        string
 }
@@ -47,26 +41,14 @@ type transferValue struct {
 	Amount       int64  `json:"amount"`
 }
 
-type transferAssetValue struct {
-	OwnerAddress string `json:"owner_address"`
-	ToAddress    string `json:"to_address"`
-	AssetName    string `json:"asset_name"`
-	Amount       int64  `json:"amount"`
-}
-
-type triggerSmartContractValue struct {
-	OwnerAddress    string `json:"owner_address"`
-	ContractAddress string `json:"contract_address"`
-	CallValue       int64  `json:"call_value"`
-}
-
 type ownerOnlyValue struct {
 	OwnerAddress string `json:"owner_address"`
 }
 
-// blockActivities returns every contract in the block whose owner is on the
-// watchlist. Amount thresholds are applied later, so a transaction that is
-// reported once and then re-scanned keeps the same classification.
+// blockActivities returns the watched-address contracts the watcher reports:
+// outgoing TRX transfers and account permission updates. Every other contract
+// type (TRC10, TRC20/USDT calls, staking, voting, ...) is deliberately ignored
+// so exchange hot wallets cannot flood the on-call channel.
 func blockActivities(b *Block, wl *Watchlist) []Activity {
 	var out []Activity
 	for _, tx := range b.Transactions {
@@ -116,31 +98,11 @@ func activityFromContract(tx Transaction, c Contract, ci int, b *Block) (Activit
 		}
 		a.Kind = KindTRXTransfer
 		a.AmountSun = v.Amount
-		a.AssetName = "TRX"
 		a.To = toBase58(v.ToAddress)
-	case "TransferAssetContract":
-		var v transferAssetValue
-		if err := json.Unmarshal(c.Parameter.Value, &v); err != nil {
-			return Activity{}, false
-		}
-		a.Kind = KindTRC10Transfer
-		a.AssetName = decodeAssetName(v.AssetName)
-		a.AssetAmount = v.Amount
-		a.To = toBase58(v.ToAddress)
-	case "TriggerSmartContract":
-		var v triggerSmartContractValue
-		if err := json.Unmarshal(c.Parameter.Value, &v); err != nil {
-			return Activity{}, false
-		}
-		a.Kind = KindContractCall
-		a.AmountSun = v.CallValue
-		a.To = toBase58(v.ContractAddress)
-	case "CreateSmartContract":
-		a.Kind = KindContractCall
 	case "AccountPermissionUpdateContract":
 		a.Kind = KindPermissionUpdate
 	default:
-		a.Kind = KindOtherActivity
+		return Activity{}, false
 	}
 	return a, true
 }
@@ -156,52 +118,22 @@ func toBase58(hexAddr string) string {
 	return addr
 }
 
-// decodeAssetName handles the bytes field being hex-encoded in the HTTP JSON.
-func decodeAssetName(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	decoded, err := hex.DecodeString(strings.TrimPrefix(raw, "0x"))
-	if err != nil {
-		return raw
-	}
-	for _, b := range decoded {
-		if b < 0x20 || b > 0x7e {
-			return raw
-		}
-	}
-	return string(decoded)
-}
-
-// shouldNotify applies the configured thresholds and switches.
-func shouldNotify(cfg *Config, a Activity) (bool, string) {
+// shouldNotify applies the transfer threshold. Permission updates are always
+// reported, because they can hand control of the account to another key.
+func shouldNotify(a Activity, minSun int64) bool {
 	switch a.Kind {
 	case KindTRXTransfer:
-		if a.AmountSun < cfg.MinTRXSun {
-			return false, "below min_trx"
-		}
-	case KindContractCall:
-		if cfg.NotifyContractCall != nil && !*cfg.NotifyContractCall {
-			return false, "contract calls disabled"
-		}
-	case KindPermissionUpdate, KindOtherActivity:
-		if cfg.NotifyOtherActivity != nil && !*cfg.NotifyOtherActivity {
-			return false, "other activity disabled"
-		}
+		return a.AmountSun >= minSun
+	case KindPermissionUpdate:
+		return true
+	default:
+		return false
 	}
-	return true, ""
 }
 
 func activityAmountText(a Activity) string {
-	switch a.Kind {
-	case KindTRXTransfer:
+	if a.Kind == KindTRXTransfer {
 		return formatTRX(a.AmountSun) + " TRX"
-	case KindTRC10Transfer:
-		return fmt.Sprintf("%d %s (raw units)", a.AssetAmount, a.AssetName)
-	case KindContractCall:
-		if a.AmountSun > 0 {
-			return formatTRX(a.AmountSun) + " TRX call value"
-		}
 	}
 	return "-"
 }
@@ -210,41 +142,29 @@ func kindLabel(a Activity) string {
 	switch a.Kind {
 	case KindTRXTransfer:
 		return "TRX transfer"
-	case KindTRC10Transfer:
-		return "TRC10 transfer"
-	case KindContractCall:
-		if a.ContractType == "CreateSmartContract" {
-			return "contract deployment"
-		}
-		return "contract call"
 	case KindPermissionUpdate:
 		return "account permission update"
 	default:
-		if a.ContractType != "" {
-			return "account activity (" + a.ContractType + ")"
-		}
 		return "account activity"
 	}
 }
 
 func formatAlert(a Activity) string {
 	var b strings.Builder
-	b.WriteString(":rotating_light: *PQ candidate activity (packed, not solidified)*\n")
+	switch a.Kind {
+	case KindPermissionUpdate:
+		b.WriteString(":warning: *PQ candidate permission change (packed, not solidified)*\n")
+	default:
+		b.WriteString(":rotating_light: *PQ candidate TRX transfer (packed, not solidified)*\n")
+	}
 	fmt.Fprintf(&b, "> address: `%s`", a.Owner)
 	if a.Label != "" {
 		fmt.Fprintf(&b, " (%s)", a.Label)
 	}
 	b.WriteString("\n")
 	fmt.Fprintf(&b, "> activity: %s\n", kindLabel(a))
-	switch a.Kind {
-	case KindTRXTransfer:
+	if a.Kind == KindTRXTransfer {
 		fmt.Fprintf(&b, "> amount: %s TRX\n", formatTRX(a.AmountSun))
-	case KindTRC10Transfer:
-		fmt.Fprintf(&b, "> asset: %s, amount: %d (raw units)\n", a.AssetName, a.AssetAmount)
-	case KindContractCall:
-		if a.AmountSun > 0 {
-			fmt.Fprintf(&b, "> call value: %s TRX\n", formatTRX(a.AmountSun))
-		}
 	}
 	if a.To != "" {
 		fmt.Fprintf(&b, "> counterparty: `%s`\n", a.To)
@@ -253,6 +173,13 @@ func formatAlert(a Activity) string {
 	fmt.Fprintf(&b, "> block: %s  result: %s\n", addThousands(strconv.FormatInt(a.BlockNum, 10)), orUnknown(a.Result))
 	fmt.Fprintf(&b, "> seen: %s (source: %s)\n",
 		time.UnixMilli(a.BlockTimeMS).UTC().Format("2006-01-02 15:04:05 MST"), a.Source)
+	if a.Kind == KindPermissionUpdate {
+		if a.Result != "" && a.Result != "SUCCESS" {
+			b.WriteString("> note: the transaction did not succeed; the permission change did not take effect.\n")
+		} else {
+			b.WriteString("> note: permission changes are alerted regardless of amount; verify with the account owner.\n")
+		}
+	}
 	return b.String()
 }
 
@@ -262,12 +189,12 @@ func phoneAlertText(a Activity) string {
 	case KindTRXTransfer:
 		return fmt.Sprintf("PQ ALERT: %s sent %s TRX at block %d. Tx %s.",
 			a.Owner, formatTRX(a.AmountSun), a.BlockNum, a.TxID)
-	case KindTRC10Transfer:
-		return fmt.Sprintf("PQ ALERT: %s sent TRC10 asset %s at block %d. Tx %s.",
-			a.Owner, a.AssetName, a.BlockNum, a.TxID)
+	case KindPermissionUpdate:
+		return fmt.Sprintf("PQ ALERT: %s submitted an account permission update at block %d. Tx %s.",
+			a.Owner, a.BlockNum, a.TxID)
 	default:
-		return fmt.Sprintf("PQ ALERT: %s performed %s at block %d. Tx %s.",
-			a.Owner, kindLabel(a), a.BlockNum, a.TxID)
+		return fmt.Sprintf("PQ ALERT: activity from %s at block %d. Tx %s.",
+			a.Owner, a.BlockNum, a.TxID)
 	}
 }
 

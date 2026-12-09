@@ -101,9 +101,9 @@ func (r *RealtimeSubscriber) handleFrames(frames [][]byte) {
 }
 
 func (r *RealtimeSubscriber) handleEvent(ev EventTrigger) {
-	// java-tron only fills fromAddress for a subset of contract types. The
-	// scanner reads owner_address from every raw contract, so let it handle the
-	// rest instead of guessing here.
+	// java-tron only fills fromAddress for a subset of contract types, and it
+	// does not fill it for AccountPermissionUpdateContract. The scanner reads
+	// owner_address from every raw contract, so it handles those cases.
 	if ev.FromAddress == "" {
 		return
 	}
@@ -111,7 +111,10 @@ func (r *RealtimeSubscriber) handleEvent(ev EventTrigger) {
 		return
 	}
 
-	kind, amountSun, assetName, assetAmount, to := classifyEvent(ev)
+	kind, amountSun, to := classifyEvent(ev)
+	if kind == "" {
+		return
+	}
 	a := Activity{
 		Key:           activityKey(ev.TransactionID, 0, ev.BlockHash),
 		TxID:          ev.TransactionID,
@@ -124,12 +127,13 @@ func (r *RealtimeSubscriber) handleEvent(ev EventTrigger) {
 		ContractType:  ev.ContractType,
 		Kind:          kind,
 		AmountSun:     amountSun,
-		AssetName:     assetName,
-		AssetAmount:   assetAmount,
 		Result:        ev.Result,
 		Source:        "realtime",
 	}
-	r.pipe.Handle(a)
+	if err := r.pipe.Handle(a); err != nil {
+		r.log.Printf("realtime alert not persisted; the scanner will retry at block %d: %v",
+			ev.BlockNumber, err)
+	}
 }
 
 func (r *RealtimeSubscriber) handleRemoved(ev EventTrigger) {
@@ -138,25 +142,26 @@ func (r *RealtimeSubscriber) handleRemoved(ev EventTrigger) {
 	if !ok || rec.Corrected {
 		return
 	}
-	if r.store.EnqueueCorrection(key, formatCorrection(rec), formatCorrectionPhone(rec)) {
+	queued, err := r.store.EnqueueCorrection(key, formatCorrection(rec), formatCorrectionPhone(rec))
+	if err != nil {
+		r.log.Printf("realtime rollback correction not persisted; the scanner will reconcile: %v", err)
+		return
+	}
+	if queued {
 		r.log.Printf("realtime rollback: queued correction for tx %s (block %d)", rec.TxID, rec.BlockNum)
 		r.pipe.notifier.Kick()
 	}
 }
 
-func classifyEvent(ev EventTrigger) (kind string, amountSun int64, assetName string, assetAmount int64, to string) {
+// classifyEvent reports only the two activity types the watcher alerts on.
+// TRC10, TRC20/USDT calls and all other contract types return an empty kind.
+func classifyEvent(ev EventTrigger) (kind string, amountSun int64, to string) {
 	switch ev.ContractType {
 	case "TransferContract":
-		return KindTRXTransfer, ev.AssetAmount, "TRX", 0, ev.ToAddress
-	case "TransferAssetContract":
-		return KindTRC10Transfer, 0, ev.AssetName, ev.AssetAmount, ev.ToAddress
-	case "TriggerSmartContract":
-		return KindContractCall, ev.ContractCallValue, "", 0, ev.ToAddress
-	case "CreateSmartContract":
-		return KindContractCall, 0, "", 0, ""
+		return KindTRXTransfer, ev.AssetAmount, ev.ToAddress
 	case "AccountPermissionUpdateContract":
-		return KindPermissionUpdate, 0, "", 0, ""
+		return KindPermissionUpdate, 0, ""
 	default:
-		return KindOtherActivity, 0, "", 0, ""
+		return "", 0, ""
 	}
 }

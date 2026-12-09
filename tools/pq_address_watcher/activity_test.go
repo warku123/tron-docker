@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"io"
+	"log"
 	"testing"
 	"time"
 )
@@ -32,7 +34,7 @@ func testBlockJSON(t *testing.T, raw string) *Block {
 	return &b
 }
 
-func TestBlockActivitiesClassifiesAndFiltersIncoming(t *testing.T) {
+func TestBlockActivitiesReportsOnlyTransfersAndPermissionUpdates(t *testing.T) {
 	block := testBlockJSON(t, `{
 	  "blockID": "0000000000000000000000000000000000000000000000000000000000000064",
 	  "block_header": {"raw_data": {"number": 100, "parentHash": "aa", "timestamp": 1700000000000}},
@@ -60,7 +62,7 @@ func TestBlockActivitiesClassifiesAndFiltersIncoming(t *testing.T) {
 	    },
 	    {
 	      "txID": "tx-call",
-	      "ret": [{"contractRet": "REVERT"}],
+	      "ret": [{"contractRet": "SUCCESS"}],
 	      "raw_data": {"contract": [{"type": "TriggerSmartContract", "parameter": {"value": {
 	        "owner_address": "`+testHexA+`", "contract_address": "`+testHexB+`", "call_value": 0
 	      }}}]}
@@ -84,54 +86,70 @@ func TestBlockActivitiesClassifiesAndFiltersIncoming(t *testing.T) {
 
 	wl := testWatchlist(t)
 	acts := blockActivities(block, wl)
-	if len(acts) != 5 {
-		t.Fatalf("got %d activities, want 5 (incoming must be ignored): %+v", len(acts), acts)
+	if len(acts) != 3 {
+		t.Fatalf("got %d activities, want 3 (incoming, calls and TRC10 must be ignored): %+v", len(acts), acts)
 	}
 	byTx := map[string]Activity{}
 	for _, a := range acts {
 		byTx[a.TxID] = a
 	}
-	if _, ok := byTx["tx-incoming"]; ok {
-		t.Fatal("incoming transfer must not be reported")
+	for _, ignored := range []string{"tx-incoming", "tx-call", "tx-trc10"} {
+		if _, ok := byTx[ignored]; ok {
+			t.Fatalf("%s must not be reported", ignored)
+		}
 	}
 	if a := byTx["tx-trx-ok"]; a.Kind != KindTRXTransfer || a.AmountSun != 500_000_000 || a.To != testAddrB {
 		t.Fatalf("unexpected trx activity: %+v", a)
 	}
-	if a := byTx["tx-call"]; a.Kind != KindContractCall || a.Result != "REVERT" || a.To != testAddrB {
-		t.Fatalf("unexpected contract call: %+v", a)
-	}
-	if a := byTx["tx-perm"]; a.Kind != KindPermissionUpdate {
-		t.Fatalf("unexpected permission update: %+v", a)
-	}
-	if a := byTx["tx-trc10"]; a.Kind != KindTRC10Transfer || a.AssetName != "1002000" || a.AssetAmount != 7 {
-		t.Fatalf("unexpected trc10 activity: %+v", a)
+	if a := byTx["tx-perm"]; a.Kind != KindPermissionUpdate || a.AmountSun != 0 {
+		t.Fatalf("unexpected permission activity: %+v", a)
 	}
 	if acts[0].BlockTimeMS != 1700000000000 || acts[0].BlockNum != 100 {
 		t.Fatalf("block metadata missing: %+v", acts[0])
 	}
 }
 
-func TestShouldNotifyThresholdAppliesOnlyToTRX(t *testing.T) {
-	enabled := true
-	cfg := &Config{MinTRXSun: 100_000_000, NotifyContractCall: &enabled, NotifyOtherActivity: &enabled}
-
-	if ok, _ := shouldNotify(cfg, Activity{Kind: KindTRXTransfer, AmountSun: 99_999_999}); ok {
+func TestShouldNotifyThresholdAndPermissionRule(t *testing.T) {
+	const minSun = 100_000_000
+	if shouldNotify(Activity{Kind: KindTRXTransfer, AmountSun: 99_999_999}, minSun) {
 		t.Fatal("dust transfer must be suppressed")
 	}
-	if ok, _ := shouldNotify(cfg, Activity{Kind: KindTRXTransfer, AmountSun: 100_000_000}); !ok {
+	if !shouldNotify(Activity{Kind: KindTRXTransfer, AmountSun: minSun}, minSun) {
 		t.Fatal("transfer at the threshold must notify")
 	}
-	if ok, _ := shouldNotify(cfg, Activity{Kind: KindTRC10Transfer, AssetAmount: 1}); !ok {
-		t.Fatal("TRC10 has no TRX threshold and must notify")
+	if !shouldNotify(Activity{Kind: KindPermissionUpdate}, minSun) {
+		t.Fatal("permission updates must always notify")
 	}
-	if ok, _ := shouldNotify(cfg, Activity{Kind: KindPermissionUpdate}); !ok {
-		t.Fatal("permission updates must notify")
+	if shouldNotify(Activity{Kind: "contract_call"}, minSun) {
+		t.Fatal("other activity types must be ignored")
 	}
+}
 
-	disabled := false
-	cfg.NotifyContractCall = &disabled
-	if ok, _ := shouldNotify(cfg, Activity{Kind: KindContractCall}); ok {
-		t.Fatal("contract calls should be suppressed when disabled")
+func TestPipelineUsesPerAddressThreshold(t *testing.T) {
+	path := writeTempWatchlist(t, testAddrA+"  global\n"+testAddrB+"  quiet  min_trx=500\n")
+	wl, err := LoadWatchlist(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testNotifierConfig("http://127.0.0.1:1", "")
+	store := testStore(t)
+	notifier := NewNotifier(cfg, store, log.New(io.Discard, "", 0))
+	pipe := NewPipeline(cfg, wl, store, notifier, log.New(io.Discard, "", 0))
+
+	if err := pipe.Handle(Activity{
+		Key: "a", TxID: "a", BlockNum: 1, BlockHash: "h", Owner: testAddrA,
+		Kind: KindTRXTransfer, AmountSun: 200_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipe.Handle(Activity{
+		Key: "b", TxID: "b", BlockNum: 1, BlockHash: "h", Owner: testAddrB,
+		Kind: KindTRXTransfer, AmountSun: 200_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if pending, _ := store.Stats(); pending != 1 {
+		t.Fatalf("pending = %d, want only the address using the global 100 TRX threshold", pending)
 	}
 }
 
@@ -154,6 +172,22 @@ func TestFormatAlertAndTRXAmounts(t *testing.T) {
 			t.Fatalf("alert text missing %q:\n%s", want, text)
 		}
 	}
+
+	perm := a
+	perm.Kind = KindPermissionUpdate
+	perm.Result = "SUCCESS"
+	permText := formatAlert(perm)
+	for _, want := range []string{"permission change", "regardless of amount", "account permission update"} {
+		if !contains(permText, want) {
+			t.Fatalf("permission alert missing %q:\n%s", want, permText)
+		}
+	}
+	failed := perm
+	failed.Result = "REVERT"
+	if !contains(formatAlert(failed), "did not take effect") {
+		t.Fatal("failed permission update must be described as not effective")
+	}
+
 	if got := formatTRX(1_000_000); got != "1" {
 		t.Fatalf("formatTRX(1 TRX) = %q", got)
 	}

@@ -6,8 +6,10 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func testNotifierConfig(webhook, phone string) *Config {
@@ -33,7 +35,9 @@ func TestNotifierDeliversAndClearsPending(t *testing.T) {
 	defer srv.Close()
 
 	store := testStore(t)
-	store.EnqueueAlert(Activity{Key: "k", TxID: "tx", BlockNum: 1, BlockHash: "h"}, "text", "")
+	if _, err := store.EnqueueAlert(Activity{Key: "k", TxID: "tx", BlockNum: 1, BlockHash: "h"}, "text", ""); err != nil {
+		t.Fatal(err)
+	}
 	n := NewNotifier(testNotifierConfig(srv.URL, ""), store, log.New(io.Discard, "", 0))
 
 	n.Flush(context.Background())
@@ -53,7 +57,9 @@ func TestNotifierKeepsPendingOnFailure(t *testing.T) {
 	defer srv.Close()
 
 	store := testStore(t)
-	store.EnqueueAlert(Activity{Key: "k", TxID: "tx", BlockNum: 1, BlockHash: "h"}, "text", "")
+	if _, err := store.EnqueueAlert(Activity{Key: "k", TxID: "tx", BlockNum: 1, BlockHash: "h"}, "text", ""); err != nil {
+		t.Fatal(err)
+	}
 	n := NewNotifier(testNotifierConfig(srv.URL, ""), store, log.New(io.Discard, "", 0))
 
 	n.Flush(context.Background())
@@ -78,7 +84,9 @@ func TestNotifierPhoneFailureDoesNotBlockSlack(t *testing.T) {
 	defer phone.Close()
 
 	store := testStore(t)
-	store.EnqueueAlert(Activity{Key: "k", TxID: "tx", BlockNum: 1, BlockHash: "h"}, "text", "phone text")
+	if _, err := store.EnqueueAlert(Activity{Key: "k", TxID: "tx", BlockNum: 1, BlockHash: "h"}, "text", "phone text"); err != nil {
+		t.Fatal(err)
+	}
 	n := NewNotifier(testNotifierConfig(slack.URL, phone.URL), store, log.New(io.Discard, "", 0))
 
 	n.Flush(context.Background())
@@ -95,12 +103,31 @@ func TestNotifierRejectsReceiverErrorPayload(t *testing.T) {
 	defer srv.Close()
 
 	store := testStore(t)
-	store.EnqueueAlert(Activity{Key: "k", TxID: "tx", BlockNum: 1, BlockHash: "h"}, "text", "")
+	if _, err := store.EnqueueAlert(Activity{Key: "k", TxID: "tx", BlockNum: 1, BlockHash: "h"}, "text", ""); err != nil {
+		t.Fatal(err)
+	}
 	n := NewNotifier(testNotifierConfig(srv.URL, ""), store, log.New(io.Discard, "", 0))
 
 	n.Flush(context.Background())
 
 	if pending, _ := store.Stats(); pending != 1 {
 		t.Fatalf("pending = %d, want the notification to stay queued", pending)
+	}
+}
+
+func TestSendWebhookErrorDoesNotLeakURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	hookURL := srv.URL + "/secret-hook-path"
+	srv.Close()
+
+	client := &http.Client{Timeout: time.Second}
+	err := SendWebhook(context.Background(), client, hookURL, map[string]string{"text": "x"})
+	if err == nil {
+		t.Fatal("expected a connection error")
+	}
+	for _, secret := range []string{"secret-hook-path", "http://", "https://"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("webhook error leaked the URL: %v", err)
+		}
 	}
 }

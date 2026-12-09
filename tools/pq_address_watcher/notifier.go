@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -86,18 +88,24 @@ func (n *Notifier) postJSON(ctx context.Context, url string, payload any) error 
 
 // SendWebhook posts one JSON payload and treats any 2xx without an explicit
 // receiver-side failure as success.
-func SendWebhook(ctx context.Context, client *http.Client, url string, payload any) error {
+func SendWebhook(ctx context.Context, client *http.Client, endpoint string, payload any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
+		// net/http wraps the full URL (including the webhook secret) in
+		// *url.Error. Keep the operation and the underlying cause only.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return fmt.Errorf("%s: %w", urlErr.Op, urlErr.Err)
+		}
 		return err
 	}
 	defer resp.Body.Close()

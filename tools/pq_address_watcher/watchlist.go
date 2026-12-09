@@ -12,10 +12,12 @@ import (
 	"time"
 )
 
-// WatchEntry is one candidate address and its human-readable label.
+// WatchEntry is one candidate address, its human-readable label and an
+// optional per-address TRX alert threshold.
 type WatchEntry struct {
-	Address string
-	Label   string
+	Address   string
+	Label     string
+	MinTRXSun *int64
 }
 
 // Watchlist is a hot-reloadable set of candidate addresses.
@@ -140,8 +142,26 @@ func parseWatchlistFile(path string) ([]WatchEntry, string, error) {
 			continue
 		}
 		seen[addr] = struct{}{}
-		label := strings.Join(fields[1:], " ")
-		entries = append(entries, WatchEntry{Address: addr, Label: label})
+		var (
+			labelParts []string
+			minSun     *int64
+		)
+		for _, field := range fields[1:] {
+			if !strings.HasPrefix(field, "min_trx=") {
+				labelParts = append(labelParts, field)
+				continue
+			}
+			sun, err := ParseTRXToSun(strings.TrimPrefix(field, "min_trx="))
+			if err != nil {
+				return nil, "", fmt.Errorf("%s:%d: min_trx: %w", path, lineNo, err)
+			}
+			minSun = &sun
+		}
+		entries = append(entries, WatchEntry{
+			Address:   addr,
+			Label:     strings.Join(labelParts, " "),
+			MinTRXSun: minSun,
+		})
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, "", fmt.Errorf("read watchlist: %w", err)
@@ -150,11 +170,15 @@ func parseWatchlistFile(path string) ([]WatchEntry, string, error) {
 		return nil, "", fmt.Errorf("watchlist %s contains no valid addresses", path)
 	}
 
-	sorted := make([]string, 0, len(entries))
+	items := make([]string, 0, len(entries))
 	for _, e := range entries {
-		sorted = append(sorted, e.Address)
+		item := e.Address + "\x00" + e.Label
+		if e.MinTRXSun != nil {
+			item += fmt.Sprintf("\x00min_trx=%d", *e.MinTRXSun)
+		}
+		items = append(items, item)
 	}
-	sort.Strings(sorted)
-	sum := sha256.Sum256([]byte(strings.Join(sorted, "\n")))
+	sort.Strings(items)
+	sum := sha256.Sum256([]byte(strings.Join(items, "\n")))
 	return entries, hex.EncodeToString(sum[:])[:12], nil
 }

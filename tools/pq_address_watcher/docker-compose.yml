@@ -8,12 +8,25 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - ./config.json:/app/config.json:ro
-      - ./watchlist.txt:/app/watchlist.txt:ro
+      # Mount the directory, not the two files: an atomic edit/rename on the
+      # host is then visible to the watcher's hot reload.
+      - ./:/app/conf:ro
       - ./data:/app/data
       - ./logs:/app/logs
+    command:
+      - "-config"
+      - "/app/conf/config.json"
+      - "-watchlist"
+      - "/app/conf/watchlist.txt"
     healthcheck:
-      test: ["./pq_address_watcher", "-config", "config.json", "-watchlist", "watchlist.txt", "-health"]
+      test:
+        - "CMD"
+        - "./pq_address_watcher"
+        - "-config"
+        - "/app/conf/config.json"
+        - "-watchlist"
+        - "/app/conf/watchlist.txt"
+        - "-health"
       interval: 60s
       timeout: 10s
       retries: 3

@@ -23,8 +23,6 @@ type Config struct {
 	PollIntervalSeconds int    `json:"poll_interval_seconds"`
 	WebhookTimeoutSecs  int    `json:"webhook_timeout_seconds"`
 	NodeTimeoutSecs     int    `json:"node_timeout_seconds"`
-	NotifyContractCall  *bool  `json:"notify_contract_call"`
-	NotifyOtherActivity *bool  `json:"notify_other_activity"`
 	StateDir            string `json:"state_dir"`
 	LogDir              string `json:"log_dir"`
 
@@ -73,14 +71,6 @@ func (c *Config) applyDefaults() {
 	}
 	if c.LogDir == "" {
 		c.LogDir = "logs"
-	}
-	if c.NotifyContractCall == nil {
-		enabled := true
-		c.NotifyContractCall = &enabled
-	}
-	if c.NotifyOtherActivity == nil {
-		enabled := true
-		c.NotifyOtherActivity = &enabled
 	}
 }
 

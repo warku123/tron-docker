@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 )
 
@@ -18,33 +19,42 @@ func NewPipeline(cfg *Config, wl *Watchlist, store *Store, notifier *Notifier, l
 	return &Pipeline{cfg: cfg, wl: wl, store: store, notifier: notifier, log: logger}
 }
 
-func (p *Pipeline) Handle(a Activity) {
+// Handle returns an error when the alert could not be written to the durable
+// outbox. Callers must not treat the block as processed in that case.
+func (p *Pipeline) Handle(a Activity) error {
 	entry, ok := p.wl.Lookup(a.Owner)
 	if !ok {
-		return
+		return nil
 	}
 	a.Label = entry.Label
 
-	notify, reason := shouldNotify(p.cfg, a)
-	if !notify {
-		// Below-threshold transfers are kept as a local record; a disabled
-		// category stays completely silent to keep exchange wallets from
-		// flooding the log.
-		if reason == "below min_trx" {
-			p.log.Printf("suppressed %s from %s (%s, amount=%s) tx=%s block=%d",
-				a.Kind, a.Owner, reason, activityAmountText(a), a.TxID, a.BlockNum)
-		}
-		return
+	minSun := p.cfg.MinTRXSun
+	if entry.MinTRXSun != nil {
+		minSun = *entry.MinTRXSun
+	}
+	if a.Kind == KindTRXTransfer && a.AmountSun < minSun {
+		// Below-threshold transfers are kept as a local record.
+		p.log.Printf("suppressed %s from %s (below min_trx=%s, amount=%s) tx=%s block=%d",
+			a.Kind, a.Owner, formatTRX(minSun), activityAmountText(a), a.TxID, a.BlockNum)
+		return nil
+	}
+	if !shouldNotify(a, minSun) {
+		return nil
 	}
 
 	phoneText := ""
 	if p.cfg.PhoneAlertURL != "" {
 		phoneText = phoneAlertText(a)
 	}
-	if !p.store.EnqueueAlert(a, formatAlert(a), phoneText) {
-		return
+	queued, err := p.store.EnqueueAlert(a, formatAlert(a), phoneText)
+	if err != nil {
+		return fmt.Errorf("persist alert for tx %s: %w", a.TxID, err)
 	}
-	p.log.Printf("alert queued: %s from %s tx=%s block=%d source=%s",
-		a.Kind, a.Owner, a.TxID, a.BlockNum, a.Source)
+	if !queued {
+		return nil
+	}
+	p.log.Printf("alert queued: %s from %s amount=%s tx=%s block=%d source=%s",
+		a.Kind, a.Owner, activityAmountText(a), a.TxID, a.BlockNum, a.Source)
 	p.notifier.Kick()
+	return nil
 }
