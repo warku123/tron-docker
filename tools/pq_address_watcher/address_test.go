@@ -46,3 +46,16 @@ func TestHexAddressToBase58RejectsNonTRON(t *testing.T) {
 		t.Fatal("expected a short address to be rejected")
 	}
 }
+
+func TestLogAndTopicAddressToBase58(t *testing.T) {
+	if got, err := LogAddressToBase58("a614f803b6fd780986a42c78ec9c7f77e6ded13c"); err != nil || got != testAddrA {
+		t.Fatalf("LogAddressToBase58 = %q, %v", got, err)
+	}
+	topic := "000000000000000000000000a614f803b6fd780986a42c78ec9c7f77e6ded13c"
+	if got, err := TopicAddressToBase58(topic); err != nil || got != testAddrA {
+		t.Fatalf("TopicAddressToBase58 = %q, %v", got, err)
+	}
+	if _, err := TopicAddressToBase58("1234"); err == nil {
+		t.Fatal("expected a short topic to be rejected")
+	}
+}

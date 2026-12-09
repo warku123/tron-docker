@@ -146,7 +146,7 @@ func smartContractCall(txID, ownerHex, contractHex string) Transaction {
 func newTestScannerWithWatchlist(t *testing.T, chain *fakeChain, store *Store, cfg *Config, wl *Watchlist) *Scanner {
 	t.Helper()
 	notifier := NewNotifier(cfg, store, log.New(io.Discard, "", 0))
-	pipe := NewPipeline(cfg, wl, store, notifier, log.New(io.Discard, "", 0))
+	pipe := NewPipeline(cfg, wl, store, notifier, nil, log.New(io.Discard, "", 0))
 	return NewScanner(cfg, chain, wl, store, pipe, log.New(io.Discard, "", 0))
 }
 

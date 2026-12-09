@@ -96,23 +96,30 @@ func TopicAddressToBase58(topic string) (string, error) {
 	return HexAddressToBase58("41" + s[24:])
 }
 
-// ValidateAddress checks the base58check encoding and the TRON 0x41 prefix.
-func ValidateAddress(addr string) error {
+// Base58ToHexAddress decodes a base58check TRON address into the 21-byte hex
+// form used by the HTTP API (41...).
+func Base58ToHexAddress(addr string) (string, error) {
 	if len(addr) != 34 || !strings.HasPrefix(addr, "T") {
-		return errors.New("address must be a 34-character base58 string starting with T")
+		return "", errors.New("address must be a 34-character base58 string starting with T")
 	}
 	raw, err := base58Decode(addr)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if len(raw) != 25 {
-		return fmt.Errorf("decoded address has %d bytes, want 25", len(raw))
+		return "", fmt.Errorf("decoded address has %d bytes, want 25", len(raw))
 	}
 	if raw[0] != 0x41 {
-		return errors.New("address does not have the TRON 0x41 prefix")
+		return "", errors.New("address does not have the TRON 0x41 prefix")
 	}
 	if !bytes.Equal(raw[21:], checksum(raw[:21])) {
-		return errors.New("address checksum mismatch")
+		return "", errors.New("address checksum mismatch")
 	}
-	return nil
+	return hex.EncodeToString(raw[:21]), nil
+}
+
+// ValidateAddress checks the base58check encoding and the TRON 0x41 prefix.
+func ValidateAddress(addr string) error {
+	_, err := Base58ToHexAddress(addr)
+	return err
 }

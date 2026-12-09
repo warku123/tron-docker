@@ -158,72 +158,95 @@ func kindLabel(a Activity) string {
 	}
 }
 
-func formatAlert(a Activity) string {
+func formatAlert(a Activity, snap accountSnapshot) string {
 	var b strings.Builder
 	switch a.Kind {
 	case KindPermissionUpdate:
-		b.WriteString(":warning: *PQ candidate permission change (packed, not solidified)*\n")
+		b.WriteString(":warning: *PQ 候选账户权限变更（已打包，未固化）*\n")
 	case KindUSDTTransfer:
-		b.WriteString(":rotating_light: *PQ candidate USDT transfer (packed, not solidified)*\n")
+		b.WriteString(":rotating_light: *PQ 候选账户 USDT 转出（已打包，未固化）*\n")
 	default:
-		b.WriteString(":rotating_light: *PQ candidate TRX transfer (packed, not solidified)*\n")
+		b.WriteString(":rotating_light: *PQ 候选账户 TRX 转出（已打包，未固化）*\n")
 	}
-	fmt.Fprintf(&b, "> address: `%s`\n", a.Owner)
-	fmt.Fprintf(&b, "> activity: %s\n", kindLabel(a))
+	fmt.Fprintf(&b, "> 地址: `%s`\n", a.Owner)
+	name := snap.Name
+	if name == "" {
+		name = "未查询"
+	}
+	fmt.Fprintf(&b, "> 账户名: %s\n", name)
 	switch a.Kind {
 	case KindTRXTransfer:
-		fmt.Fprintf(&b, "> amount: %s TRX\n", formatTRX(a.AmountSun))
+		fmt.Fprintf(&b, "> 转出金额: %s TRX\n", formatTRX(a.AmountSun))
+		b.WriteString("> 当前 TRX 余额（查询时）: " + formatSnapshotTRX(snap) + "\n")
 	case KindUSDTTransfer:
-		fmt.Fprintf(&b, "> amount: %s USDT\n", formatUSDT(a.AmountUSDT))
+		fmt.Fprintf(&b, "> 转出金额: %s USDT\n", formatUSDT(a.AmountUSDT))
+		b.WriteString("> 当前 USDT 余额（查询时）: " + formatSnapshotUSDT(snap) + "\n")
+		b.WriteString("> 当前 TRX 余额（查询时）: " + formatSnapshotTRX(snap) + "\n")
+	case KindPermissionUpdate:
+		b.WriteString("> 当前 TRX 余额（查询时）: " + formatSnapshotTRX(snap) + "\n")
+		b.WriteString("> 当前 USDT 余额（查询时）: " + formatSnapshotUSDT(snap) + "\n")
 	}
 	if a.To != "" {
-		fmt.Fprintf(&b, "> counterparty: `%s`\n", a.To)
+		fmt.Fprintf(&b, "> 对方地址: `%s`\n", a.To)
 	}
-	fmt.Fprintf(&b, "> tx: <https://tronscan.org/#/transaction/%s|%s>\n", a.TxID, shortHash(a.TxID))
-	fmt.Fprintf(&b, "> block: %s  result: %s\n", addThousands(strconv.FormatInt(a.BlockNum, 10)), orUnknown(a.Result))
-	fmt.Fprintf(&b, "> seen: %s (source: %s)\n",
+	fmt.Fprintf(&b, "> 交易: <https://tronscan.org/#/transaction/%s|%s>\n", a.TxID, shortHash(a.TxID))
+	fmt.Fprintf(&b, "> 区块: %s  结果: %s\n", addThousands(strconv.FormatInt(a.BlockNum, 10)), orUnknown(a.Result))
+	fmt.Fprintf(&b, "> 时间: %s（来源: %s）\n",
 		time.UnixMilli(a.BlockTimeMS).UTC().Format("2006-01-02 15:04:05 MST"), a.Source)
 	if a.Kind == KindPermissionUpdate {
 		if a.Result != "" && a.Result != "SUCCESS" {
-			b.WriteString("> note: the transaction did not succeed; the permission change did not take effect.\n")
+			b.WriteString("> 说明: 交易未成功，权限变更未生效。\n")
 		} else {
-			b.WriteString("> note: permission changes are alerted regardless of amount; verify with the account owner.\n")
+			b.WriteString("> 说明: 权限变更不设金额门槛，请与账户所有者核实。\n")
 		}
 	}
 	return b.String()
 }
 
-// phoneAlertText is a short ASCII summary suitable for text-to-speech.
+func formatSnapshotTRX(snap accountSnapshot) string {
+	if !snap.TRXKnown {
+		return "查询失败"
+	}
+	return formatTRX(snap.TRXSun) + " TRX"
+}
+
+func formatSnapshotUSDT(snap accountSnapshot) string {
+	if !snap.USDTKnown {
+		return "查询失败"
+	}
+	return formatUSDT(snap.USDTRaw) + " USDT"
+}
+
+// phoneAlertText is a short Chinese summary suitable for text-to-speech.
 func phoneAlertText(a Activity) string {
 	switch a.Kind {
 	case KindTRXTransfer:
-		return fmt.Sprintf("PQ ALERT: %s sent %s TRX at block %d. Tx %s.",
-			a.Owner, formatTRX(a.AmountSun), a.BlockNum, a.TxID)
+		return fmt.Sprintf("PQ 告警：地址 %s 在区块 %d 转出 %s TRX。交易 %s。",
+			a.Owner, a.BlockNum, formatTRX(a.AmountSun), a.TxID)
 	case KindUSDTTransfer:
-		return fmt.Sprintf("PQ ALERT: %s sent %s USDT at block %d. Tx %s.",
-			a.Owner, formatUSDT(a.AmountUSDT), a.BlockNum, a.TxID)
+		return fmt.Sprintf("PQ 告警：地址 %s 在区块 %d 转出 %s USDT。交易 %s。",
+			a.Owner, a.BlockNum, formatUSDT(a.AmountUSDT), a.TxID)
 	case KindPermissionUpdate:
-		return fmt.Sprintf("PQ ALERT: %s submitted an account permission update at block %d. Tx %s.",
+		return fmt.Sprintf("PQ 告警：地址 %s 在区块 %d 提交权限变更。交易 %s。",
 			a.Owner, a.BlockNum, a.TxID)
 	default:
-		return fmt.Sprintf("PQ ALERT: activity from %s at block %d. Tx %s.",
+		return fmt.Sprintf("PQ 告警：地址 %s 在区块 %d 有账户活动。交易 %s。",
 			a.Owner, a.BlockNum, a.TxID)
 	}
 }
 
 func formatCorrection(rec NotifiedRecord) string {
 	var b strings.Builder
-	b.WriteString(":warning: *PQ alert correction: transaction rolled back*\n")
-	fmt.Fprintf(&b, "> address: `%s`\n", rec.Owner)
-	fmt.Fprintf(&b, "> tx: <https://tronscan.org/#/transaction/%s|%s>\n", rec.TxID, shortHash(rec.TxID))
-	fmt.Fprintf(&b, "> original block: %s\n", addThousands(strconv.FormatInt(rec.BlockNum, 10)))
-	b.WriteString("> note: the block that contained this transaction was replaced by a fork; " +
-		"the original alert no longer reflects the canonical chain.\n")
+	b.WriteString(":warning: *PQ 告警更正：交易已回滚*\n")
+	fmt.Fprintf(&b, "> 地址: `%s`\n", rec.Owner)
+	fmt.Fprintf(&b, "> 交易: <https://tronscan.org/#/transaction/%s|%s>\n", rec.TxID, shortHash(rec.TxID))
+	fmt.Fprintf(&b, "> 原区块: %s\n", addThousands(strconv.FormatInt(rec.BlockNum, 10)))
+	b.WriteString("> 说明: 原区块已被分叉替换，之前的告警不再代表主链状态。\n")
 	return b.String()
 }
 
 func formatCorrectionPhone(rec NotifiedRecord) string {
-	return fmt.Sprintf("PQ ALERT CORRECTION: transaction %s from block %d was rolled back by a fork.",
+	return fmt.Sprintf("PQ 告警更正：交易 %s（原区块 %d）已被分叉回滚。",
 		rec.TxID, rec.BlockNum)
 }
 
@@ -281,7 +304,7 @@ func shortHash(h string) string {
 
 func orUnknown(s string) string {
 	if s == "" {
-		return "UNKNOWN"
+		return "未知"
 	}
 	return s
 }

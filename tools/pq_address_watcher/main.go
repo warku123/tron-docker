@@ -55,8 +55,8 @@ func main() {
 	}
 
 	notifier := NewNotifier(cfg, store, logger)
-	pipe := NewPipeline(cfg, wl, store, notifier, logger)
 	client := NewTRONClient(cfg.NodeHTTP, cfg.NodeTimeout())
+	pipe := NewPipeline(cfg, wl, store, notifier, client, logger)
 	scanner := NewScanner(cfg, client, wl, store, pipe, logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -86,12 +86,11 @@ func orDisabled(s string) string {
 // runPingWebhook sends a clearly marked TEST message through the same delivery
 // path used for real alerts. It does not touch state or the outbox.
 func runPingWebhook(cfg *Config, wl *Watchlist) int {
-	text := fmt.Sprintf(":test_tube: *TEST ONLY — pq-address-watcher connectivity check*\n"+
-		"> watchlist: %d addresses (version %s)\n"+
-		"> node: %s\n"+
-		"> alert rule: outgoing TRX and USDT at each address's own thresholds, "+
-		"plus every account permission update\n"+
-		"> no account activity is implied; this message only verifies webhook delivery.",
+	text := fmt.Sprintf(":test_tube: *仅测试 — pq-address-watcher 连通性检查*\n"+
+		"> 名单: %d 个地址（版本 %s）\n"+
+		"> 节点: %s\n"+
+		"> 报警规则: 每个地址自己的 TRX/USDT 阈值，以及全部账户权限变更\n"+
+		"> 本消息不代表账户活动，仅验证 Webhook 投递。",
 		wl.Len(), wl.Version(), cfg.NodeHTTP)
 
 	client := &http.Client{Timeout: cfg.WebhookTimeout()}

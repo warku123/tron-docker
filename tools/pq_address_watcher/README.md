@@ -76,9 +76,12 @@ event.subscribe = {
 ZeroMQ is optional: leave `zmq_endpoint` empty and the watcher runs on block
 scanning alone (TRX is typically one block behind, about 3 seconds).
 
-The HTTP API must expose `wallet/getnowblock`, `wallet/getblockbynum` and
-`wallet/gettransactioninfobyid`. The last one is required for USDT log decoding;
-if the node does not keep transaction info, USDT alerts cannot be produced.
+The HTTP API must expose `wallet/getnowblock`, `wallet/getblockbynum`,
+`wallet/gettransactioninfobyid` and `wallet/getaccount`. The transaction-info
+endpoint is required for USDT log decoding. USDT balance display additionally
+uses `wallet/triggerconstantcontract`; enable `vm.supportConstant = true` on the
+node if you want the remaining USDT balance. If constant calls are disabled, the
+alert still fires but shows `当前 USDT 余额（查询时）: 查询失败`.
 
 ## Configuration
 
@@ -111,6 +114,17 @@ webhook secret, so `config.json` is git-ignored.
 | Permission update transaction fails on chain | Alert, with `result` shown and a note that it did not take effect |
 | Watched address only receives a transfer | Never reported |
 | Other TRC20, TRC10, contract call, staking, voting | Never reported |
+
+Alerts are in Chinese and include the account name from `getaccount` plus the
+current balance at query time:
+
+- TRX transfer: outgoing amount and current TRX balance.
+- USDT transfer: outgoing amount and current USDT balance.
+- Permission update: current TRX and USDT balances. A failed permission
+  update is marked as not effective.
+
+Balance lookups are best effort. A node or contract-call failure never
+suppresses the alert; the field is shown as `查询失败` instead.
 
 An alert means "candidate account activity", not proof of a PQ attack.
 
@@ -207,9 +221,10 @@ go test ./...
 ```
 
 The tests cover address encoding, CSV parsing, per-address thresholds and hot
-reload, TRX and USDT activity classification, dedupe, webhook retry and URL
-redaction, outbox persistence and rollback, gap backfill, same-height forks,
-realtime-only forks and permission updates.
+reload, TRX and USDT activity classification, account enrichment and Chinese
+alert formatting, dedupe, webhook retry and URL redaction, outbox persistence
+and rollback, gap backfill, same-height forks, realtime-only forks and
+permission updates.
 
 ## Limitations
 
@@ -218,6 +233,9 @@ realtime-only forks and permission updates.
   handling before relying on them.
 - **USDT is scan-only.** It depends on `wallet/gettransactioninfobyid`; a node
   without transaction info cannot produce USDT alerts.
+- **USDT balance needs constant calls.** `wallet/triggerconstantcontract` must
+  be enabled on the node (`vm.supportConstant = true`). Without it, USDT alerts
+  still fire but the remaining USDT balance is shown as `查询失败`.
 - **Six decimals.** Token amounts use the USDT six-decimal scale.
 - **No contract-call or staking monitoring.** Only TRX, USDT and permission
   updates are in scope.
