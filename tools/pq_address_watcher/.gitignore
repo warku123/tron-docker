@@ -1,0 +1,5 @@
+config.json
+watchlist.txt
+data/
+logs/
+pq_address_watcher

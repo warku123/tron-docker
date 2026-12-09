@@ -1,0 +1,14 @@
+{
+  "node_http": "http://host.docker.internal:8090",
+  "zmq_endpoint": "tcp://host.docker.internal:5555",
+  "webhook_url": "https://hooks.slack.com/services/REPLACE/ME",
+  "phone_alert_url": "",
+  "min_trx": "100",
+  "start_block": 0,
+  "poll_interval_seconds": 1,
+  "webhook_timeout_seconds": 10,
+  "notify_contract_call": true,
+  "notify_other_activity": true,
+  "state_dir": "data",
+  "log_dir": "logs"
+}

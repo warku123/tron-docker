@@ -1,0 +1,5 @@
+# One TRON mainnet address per line.
+# Everything after # is ignored; an optional label may follow the address.
+# Generate this file from the approved candidate list, then restart or wait
+# for the watcher to hot-reload it.
+TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t  example-cold-wallet
