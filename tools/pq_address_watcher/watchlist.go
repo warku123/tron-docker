@@ -110,6 +110,23 @@ func (w *Watchlist) Entries() []WatchEntry {
 	return out
 }
 
+func looksLikeAmount(s string) bool {
+	if s == "" {
+		return false
+	}
+	dot := false
+	for _, r := range s {
+		switch {
+		case r >= '0' && r <= '9':
+		case r == '.' && !dot:
+			dot = true
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func parseWatchlistFile(path string) ([]WatchEntry, string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -146,16 +163,29 @@ func parseWatchlistFile(path string) ([]WatchEntry, string, error) {
 			labelParts []string
 			minSun     *int64
 		)
-		for _, field := range fields[1:] {
-			if !strings.HasPrefix(field, "min_trx=") {
-				labelParts = append(labelParts, field)
+		for i, field := range fields[1:] {
+			if strings.HasPrefix(field, "min_trx=") {
+				if minSun != nil {
+					return nil, "", fmt.Errorf("%s:%d: multiple thresholds", path, lineNo)
+				}
+				sun, err := ParseTRXToSun(strings.TrimPrefix(field, "min_trx="))
+				if err != nil {
+					return nil, "", fmt.Errorf("%s:%d: min_trx: %w", path, lineNo, err)
+				}
+				minSun = &sun
 				continue
 			}
-			sun, err := ParseTRXToSun(strings.TrimPrefix(field, "min_trx="))
-			if err != nil {
-				return nil, "", fmt.Errorf("%s:%d: min_trx: %w", path, lineNo, err)
+			// Column form: ADDRESS  MIN_TRX  [LABEL]. The second token is the
+			// threshold when it looks like an amount.
+			if i == 0 && minSun == nil && looksLikeAmount(field) {
+				sun, err := ParseTRXToSun(field)
+				if err != nil {
+					return nil, "", fmt.Errorf("%s:%d: min_trx: %w", path, lineNo, err)
+				}
+				minSun = &sun
+				continue
 			}
-			minSun = &sun
+			labelParts = append(labelParts, field)
 		}
 		entries = append(entries, WatchEntry{
 			Address:   addr,

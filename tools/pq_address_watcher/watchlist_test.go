@@ -19,8 +19,8 @@ func writeTempWatchlist(t *testing.T, content string) string {
 func TestLoadWatchlist(t *testing.T) {
 	path := writeTempWatchlist(t, `
 # candidate accounts
-TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t  cold-wallet-1
-T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb  quiet-wallet  min_trx=250.5
+TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t  100  cold-wallet-1
+T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb  250.5  quiet-wallet
 TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t  duplicate-entry
 `)
 	w, err := LoadWatchlist(path)
@@ -31,7 +31,7 @@ TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t  duplicate-entry
 		t.Fatalf("got %d entries, want 2", w.Len())
 	}
 	e, ok := w.Lookup("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t")
-	if !ok || e.Label != "cold-wallet-1" || e.MinTRXSun != nil {
+	if !ok || e.Label != "cold-wallet-1" || e.MinTRXSun == nil || *e.MinTRXSun != 100_000_000 {
 		t.Fatalf("unexpected lookup result: %+v ok=%v", e, ok)
 	}
 	e, ok = w.Lookup("T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb")
@@ -40,6 +40,33 @@ TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t  duplicate-entry
 	}
 	if len(w.Version()) != 12 {
 		t.Fatalf("unexpected version %q", w.Version())
+	}
+}
+
+func TestWatchlistThresholdsAreIndependentPerAddress(t *testing.T) {
+	path := writeTempWatchlist(t, ""+
+		"TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t  100  shared-label\n"+
+		"T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb  100000  shared-label\n")
+	w, err := LoadWatchlist(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := w.Lookup("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t")
+	b, _ := w.Lookup("T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb")
+	if a.MinTRXSun == nil || b.MinTRXSun == nil || *a.MinTRXSun != 100_000_000 || *b.MinTRXSun != 100_000_000_000 {
+		t.Fatalf("thresholds are not independent: a=%+v b=%+v", a, b)
+	}
+}
+
+func TestWatchlistAcceptsLegacyKeyValueThreshold(t *testing.T) {
+	path := writeTempWatchlist(t, "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t  exchange  min_trx=500\n")
+	w, err := LoadWatchlist(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _ := w.Lookup("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t")
+	if e.MinTRXSun == nil || *e.MinTRXSun != 500_000_000 {
+		t.Fatalf("legacy threshold not parsed: %+v", e)
 	}
 }
 
@@ -75,25 +102,29 @@ func TestWatchlistReloadKeepsOldOnError(t *testing.T) {
 }
 
 func TestWatchlistRejectsInvalidThreshold(t *testing.T) {
-	path := writeTempWatchlist(t, "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t  bad  min_trx=-1\n")
+	path := writeTempWatchlist(t, "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t  min_trx=-1\n")
 	if _, err := LoadWatchlist(path); err == nil {
 		t.Fatal("expected an invalid min_trx to be rejected")
 	}
-	path = writeTempWatchlist(t, "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t  bad  min_trx=1.0000001\n")
+	path = writeTempWatchlist(t, "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t  1.0000001  bad\n")
 	if _, err := LoadWatchlist(path); err == nil {
-		t.Fatal("expected an over-precise min_trx to be rejected")
+		t.Fatal("expected an over-precise threshold column to be rejected")
+	}
+	path = writeTempWatchlist(t, "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t  100  min_trx=200  duplicate\n")
+	if _, err := LoadWatchlist(path); err == nil {
+		t.Fatal("expected duplicate thresholds to be rejected")
 	}
 }
 
 func TestWatchlistVersionChangesWithThreshold(t *testing.T) {
 	addr := "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
-	path := writeTempWatchlist(t, addr+"  cold\n")
+	path := writeTempWatchlist(t, addr+"  100  cold\n")
 	w, err := LoadWatchlist(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	first := w.Version()
-	if err := os.WriteFile(path, []byte(addr+"  cold  min_trx=500\n"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(addr+"  500  cold\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	changed, err := w.Reload()

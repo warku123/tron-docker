@@ -86,7 +86,7 @@ webhook secret, so `config.json` is git-ignored.
 | `zmq_endpoint` | empty | Node ZeroMQ endpoint, for example `tcp://host.docker.internal:5555`. Empty disables the realtime path. |
 | `webhook_url` | required | Slack-compatible incoming webhook. Receives `{"text": "..."}`. |
 | `phone_alert_url` | empty | Optional escalation endpoint. Receives `{"message": "..."}` with a short ASCII summary. A phone failure never blocks the webhook alert. |
-| `min_trx` | required | Global threshold for outgoing TRX transfers, in decimal TRX (for example `"100"`). An address can override it in the watchlist. |
+| `min_trx` | required | Fallback threshold for watchlist lines that omit their own MIN_TRX column, in decimal TRX. Every address in the shipped list has an explicit per-address value. |
 | `start_block` | `0` | `0` starts at the current chain head (and processes that head block). A positive height backfills from that block. |
 | `poll_interval_seconds` | `1` | Scanner interval when caught up. Catch-up runs without sleeping. |
 | `webhook_timeout_seconds` | `10` | Per-attempt webhook timeout. |
@@ -121,15 +121,23 @@ alert queue.
 ## Watchlist
 
 `watchlist.txt` holds one base58 TRON address per line. `#` starts a comment.
-An optional label and an optional per-address threshold may follow the address:
+Each line has three columns: address, its own transfer threshold in TRX, and an
+optional free-text label:
 
 ```text
-TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t  dormant-cold-wallet
-T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb  exchange-cold-wallet  min_trx=100000
+# ADDRESS                              MIN_TRX   LABEL
+TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t    100       dormant-cold-wallet
+T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb    100000    exchange-cold-wallet
 ```
 
-Without `min_trx=`, the global `min_trx` applies. The override is useful when
-active exchange wallets share the file with dormant candidate accounts.
+The second column is the per-address alert threshold: an outgoing TRX transfer
+is reported only when it is at or above that address's value. Labels are notes
+only; the code never derives a threshold from a label or from any account
+category. Change one line to change one address.
+
+If a line omits the threshold, the global `min_trx` from `config.json` is used
+as a fallback. The shipped watchlist gives every address an explicit value. For
+backward compatibility, `min_trx=<TRX>` is also accepted as a key-value token.
 
 The file is validated (base58 checksum and `0x41` prefix, threshold syntax) and
 reloaded automatically when its mtime or size changes. A malformed edit keeps

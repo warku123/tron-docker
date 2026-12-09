@@ -126,7 +126,7 @@ func TestShouldNotifyThresholdAndPermissionRule(t *testing.T) {
 }
 
 func TestPipelineUsesPerAddressThreshold(t *testing.T) {
-	path := writeTempWatchlist(t, testAddrA+"  global\n"+testAddrB+"  quiet  min_trx=500\n")
+	path := writeTempWatchlist(t, testAddrA+"  100  global\n"+testAddrB+"  500  quiet\n")
 	wl, err := LoadWatchlist(path)
 	if err != nil {
 		t.Fatal(err)
