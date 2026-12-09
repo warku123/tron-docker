@@ -53,7 +53,7 @@ func main() {
 
 	notifier := NewNotifier(cfg, store, logger)
 	pipe := NewPipeline(cfg, wl, store, notifier, logger)
-	client := NewTRONClient(cfg.NodeHTTP, 15*time.Second)
+	client := NewTRONClient(cfg.NodeHTTP, cfg.NodeTimeout())
 	scanner := NewScanner(cfg, client, wl, store, pipe, logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

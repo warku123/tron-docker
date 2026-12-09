@@ -76,6 +76,7 @@ webhook secret, so `config.json` is git-ignored.
 | `start_block` | `0` | `0` starts at the current chain head (and processes that head block). A positive height backfills from that block. |
 | `poll_interval_seconds` | `1` | Scanner interval when caught up. Catch-up runs without sleeping. |
 | `webhook_timeout_seconds` | `10` | Per-attempt webhook timeout. |
+| `node_timeout_seconds` | `15` | Timeout for each FullNode HTTP request. |
 | `notify_contract_call` | `true` | Alert on contract calls and contract deployments initiated by a watched address. TRC20 amounts are not decoded in this version. |
 | `notify_other_activity` | `true` | Alert on permission updates, staking, voting and other owner-initiated operations. |
 | `state_dir` | `data` | Directory for `state.json` (cursor, dedupe index, outbox). Must be persistent. |

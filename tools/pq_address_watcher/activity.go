@@ -192,6 +192,20 @@ func shouldNotify(cfg *Config, a Activity) (bool, string) {
 	return true, ""
 }
 
+func activityAmountText(a Activity) string {
+	switch a.Kind {
+	case KindTRXTransfer:
+		return formatTRX(a.AmountSun) + " TRX"
+	case KindTRC10Transfer:
+		return fmt.Sprintf("%d %s (raw units)", a.AssetAmount, a.AssetName)
+	case KindContractCall:
+		if a.AmountSun > 0 {
+			return formatTRX(a.AmountSun) + " TRX call value"
+		}
+	}
+	return "-"
+}
+
 func kindLabel(a Activity) string {
 	switch a.Kind {
 	case KindTRXTransfer:

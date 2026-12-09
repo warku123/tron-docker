@@ -31,8 +31,8 @@ func (p *Pipeline) Handle(a Activity) {
 		// category stays completely silent to keep exchange wallets from
 		// flooding the log.
 		if reason == "below min_trx" {
-			p.log.Printf("suppressed %s from %s (%s) tx=%s block=%d",
-				a.Kind, a.Owner, reason, a.TxID, a.BlockNum)
+			p.log.Printf("suppressed %s from %s (%s, amount=%s) tx=%s block=%d",
+				a.Kind, a.Owner, reason, activityAmountText(a), a.TxID, a.BlockNum)
 		}
 		return
 	}

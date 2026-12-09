@@ -45,6 +45,9 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	if cfg.PollIntervalSeconds != 1 || cfg.StateDir != "data" || cfg.LogDir != "logs" {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
+	if cfg.NodeTimeoutSecs != 15 {
+		t.Fatalf("node timeout default = %d, want 15", cfg.NodeTimeoutSecs)
+	}
 	if !*cfg.NotifyContractCall || !*cfg.NotifyOtherActivity {
 		t.Fatal("activity switches should default to true")
 	}

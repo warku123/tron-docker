@@ -22,6 +22,7 @@ type Config struct {
 	StartBlock          int64  `json:"start_block"`
 	PollIntervalSeconds int    `json:"poll_interval_seconds"`
 	WebhookTimeoutSecs  int    `json:"webhook_timeout_seconds"`
+	NodeTimeoutSecs     int    `json:"node_timeout_seconds"`
 	NotifyContractCall  *bool  `json:"notify_contract_call"`
 	NotifyOtherActivity *bool  `json:"notify_other_activity"`
 	StateDir            string `json:"state_dir"`
@@ -63,6 +64,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.WebhookTimeoutSecs == 0 {
 		c.WebhookTimeoutSecs = 10
+	}
+	if c.NodeTimeoutSecs == 0 {
+		c.NodeTimeoutSecs = 15
 	}
 	if c.StateDir == "" {
 		c.StateDir = "data"
@@ -110,6 +114,9 @@ func (c *Config) validate() error {
 	if c.WebhookTimeoutSecs < 1 || c.WebhookTimeoutSecs > 60 {
 		return errors.New("webhook_timeout_seconds must be between 1 and 60")
 	}
+	if c.NodeTimeoutSecs < 1 || c.NodeTimeoutSecs > 120 {
+		return errors.New("node_timeout_seconds must be between 1 and 120")
+	}
 	return nil
 }
 
@@ -133,6 +140,10 @@ func (c *Config) PollInterval() time.Duration {
 
 func (c *Config) WebhookTimeout() time.Duration {
 	return time.Duration(c.WebhookTimeoutSecs) * time.Second
+}
+
+func (c *Config) NodeTimeout() time.Duration {
+	return time.Duration(c.NodeTimeoutSecs) * time.Second
 }
 
 // ParseTRXToSun converts a decimal TRX amount into SUN without floating point
