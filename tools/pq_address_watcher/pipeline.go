@@ -12,17 +12,11 @@ import (
 // formatting can be tested without a node.
 type AccountReader interface {
 	Account(ctx context.Context, addr string) (*AccountInfo, error)
-	USDTBalance(ctx context.Context, owner, contract string) (int64, error)
 }
 
 // accountSnapshot is the account context attached to one alert.
 type accountSnapshot struct {
-	Name         string
-	AccountKnown bool
-	TRXSun       int64
-	TRXKnown     bool
-	USDTRaw      int64
-	USDTKnown    bool
+	Name string
 }
 
 // Pipeline applies the watchlist thresholds and notification dedupe to an
@@ -84,14 +78,14 @@ func (p *Pipeline) Handle(a Activity) error {
 	return nil
 }
 
-// snapshot fetches the account name and the relevant remaining balance. A
-// failed lookup must never suppress the alert; it is shown as unknown instead.
+// snapshot fetches the account name for the alert. A failed lookup must never
+// suppress the alert; it is shown as unknown instead.
 func (p *Pipeline) snapshot(a Activity) accountSnapshot {
 	var snap accountSnapshot
 	if p.accounts == nil {
 		return snap
 	}
-	// Keep the alert latency bounded even if the node HTTP API is degraded.
+	// Keep alert latency bounded even if the node HTTP API is degraded.
 	timeout := 3 * time.Second
 	if p.cfg.NodeTimeout() < timeout {
 		timeout = p.cfg.NodeTimeout()
@@ -102,9 +96,6 @@ func (p *Pipeline) snapshot(a Activity) accountSnapshot {
 	acc, err := p.accounts.Account(ctx, a.Owner)
 	switch {
 	case err == nil:
-		snap.AccountKnown = true
-		snap.TRXKnown = true
-		snap.TRXSun = acc.Balance
 		snap.Name = acc.Name()
 		if snap.Name == "" {
 			snap.Name = "未设置"
@@ -114,16 +105,6 @@ func (p *Pipeline) snapshot(a Activity) accountSnapshot {
 	default:
 		snap.Name = "查询失败"
 		p.log.Printf("查询账户 %s 失败: %v", a.Owner, err)
-	}
-
-	if a.Kind == KindUSDTTransfer || a.Kind == KindPermissionUpdate {
-		raw, err := p.accounts.USDTBalance(ctx, a.Owner, p.cfg.USDTContract)
-		if err != nil {
-			p.log.Printf("查询地址 %s 的 USDT 余额失败: %v", a.Owner, err)
-		} else {
-			snap.USDTRaw = raw
-			snap.USDTKnown = true
-		}
 	}
 	return snap
 }

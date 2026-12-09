@@ -177,14 +177,8 @@ func formatAlert(a Activity, snap accountSnapshot) string {
 	switch a.Kind {
 	case KindTRXTransfer:
 		fmt.Fprintf(&b, "> 转出金额: %s TRX\n", formatTRX(a.AmountSun))
-		b.WriteString("> 当前 TRX 余额（查询时）: " + formatSnapshotTRX(snap) + "\n")
 	case KindUSDTTransfer:
 		fmt.Fprintf(&b, "> 转出金额: %s USDT\n", formatUSDT(a.AmountUSDT))
-		b.WriteString("> 当前 USDT 余额（查询时）: " + formatSnapshotUSDT(snap) + "\n")
-		b.WriteString("> 当前 TRX 余额（查询时）: " + formatSnapshotTRX(snap) + "\n")
-	case KindPermissionUpdate:
-		b.WriteString("> 当前 TRX 余额（查询时）: " + formatSnapshotTRX(snap) + "\n")
-		b.WriteString("> 当前 USDT 余额（查询时）: " + formatSnapshotUSDT(snap) + "\n")
 	}
 	if a.To != "" {
 		fmt.Fprintf(&b, "> 对方地址: `%s`\n", a.To)
@@ -201,20 +195,6 @@ func formatAlert(a Activity, snap accountSnapshot) string {
 		}
 	}
 	return b.String()
-}
-
-func formatSnapshotTRX(snap accountSnapshot) string {
-	if !snap.TRXKnown {
-		return "查询失败"
-	}
-	return formatTRX(snap.TRXSun) + " TRX"
-}
-
-func formatSnapshotUSDT(snap accountSnapshot) string {
-	if !snap.USDTKnown {
-		return "查询失败"
-	}
-	return formatUSDT(snap.USDTRaw) + " USDT"
 }
 
 // phoneAlertText is a short Chinese summary suitable for text-to-speech.

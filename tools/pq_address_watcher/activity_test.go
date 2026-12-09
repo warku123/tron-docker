@@ -228,8 +228,6 @@ func TestPipelineUsesPerAddressThresholds(t *testing.T) {
 type fakeAccountReader struct {
 	account    *AccountInfo
 	accountErr error
-	usdt       int64
-	usdtErr    error
 }
 
 func (f *fakeAccountReader) Account(ctx context.Context, addr string) (*AccountInfo, error) {
@@ -239,22 +237,14 @@ func (f *fakeAccountReader) Account(ctx context.Context, addr string) (*AccountI
 	return f.account, nil
 }
 
-func (f *fakeAccountReader) USDTBalance(ctx context.Context, owner, contract string) (int64, error) {
-	if f.usdtErr != nil {
-		return 0, f.usdtErr
-	}
-	return f.usdt, nil
-}
-
-func TestPipelineEnrichesAlertWithAccountNameAndBalance(t *testing.T) {
+func TestPipelineEnrichesAlertWithAccountName(t *testing.T) {
 	cfg := testNotifierConfig("http://127.0.0.1:1", "")
 	cfg.USDTContract = DefaultUSDTContract
 	wl := testWatchlistWith(t, "0", "0")
 	store := testStore(t)
 	notifier := NewNotifier(cfg, store, log.New(io.Discard, "", 0))
 	reader := &fakeAccountReader{
-		account: &AccountInfo{Address: testAddrA, Balance: 5_000_000, AccountName: "测试账户"},
-		usdt:    2_500_000,
+		account: &AccountInfo{Address: testAddrA, AccountName: "测试账户"},
 	}
 	pipe := NewPipeline(cfg, wl, store, notifier, reader, log.New(io.Discard, "", 0))
 
@@ -274,12 +264,12 @@ func TestPipelineEnrichesAlertWithAccountNameAndBalance(t *testing.T) {
 	if len(outbox) != 2 {
 		t.Fatalf("outbox = %d, want 2", len(outbox))
 	}
-	for _, want := range []string{"账户名: 测试账户", "当前 TRX 余额（查询时）: 5 TRX"} {
+	for _, want := range []string{"账户名: 测试账户", "转出金额: 1 TRX"} {
 		if !contains(outbox[0].Text, want) {
 			t.Fatalf("TRX alert missing %q:\n%s", want, outbox[0].Text)
 		}
 	}
-	for _, want := range []string{"账户名: 测试账户", "当前 USDT 余额（查询时）: 2.5 USDT"} {
+	for _, want := range []string{"账户名: 测试账户", "转出金额: 1 USDT"} {
 		if !contains(outbox[1].Text, want) {
 			t.Fatalf("USDT alert missing %q:\n%s", want, outbox[1].Text)
 		}
@@ -298,9 +288,9 @@ func TestFormatAlertAndAmounts(t *testing.T) {
 		Result:      "SUCCESS",
 		Source:      "scan",
 	}
-	snap := accountSnapshot{Name: "冷钱包一", AccountKnown: true, TRXKnown: true, TRXSun: 5_000_000_000}
+	snap := accountSnapshot{Name: "冷钱包一"}
 	text := formatAlert(a, snap)
-	for _, want := range []string{"已打包，未固化", "冷钱包一", "5,000 TRX", "1,234.5 TRX", "tronscan.org", "78,123,456", "SUCCESS"} {
+	for _, want := range []string{"已打包，未固化", "冷钱包一", "1,234.5 TRX", "tronscan.org", "78,123,456", "SUCCESS"} {
 		if !contains(text, want) {
 			t.Fatalf("alert text missing %q:\n%s", want, text)
 		}
@@ -309,10 +299,8 @@ func TestFormatAlertAndAmounts(t *testing.T) {
 	usdt := a
 	usdt.Kind = KindUSDTTransfer
 	usdt.AmountUSDT = 2_500_000
-	snap.USDTKnown = true
-	snap.USDTRaw = 10_000_000
 	usdtText := formatAlert(usdt, snap)
-	for _, want := range []string{"USDT 转出", "2.5 USDT", "10 USDT"} {
+	for _, want := range []string{"USDT 转出", "2.5 USDT"} {
 		if !contains(usdtText, want) {
 			t.Fatalf("USDT alert missing %q:\n%s", want, usdtText)
 		}
@@ -321,7 +309,7 @@ func TestFormatAlertAndAmounts(t *testing.T) {
 	perm := a
 	perm.Kind = KindPermissionUpdate
 	permText := formatAlert(perm, snap)
-	for _, want := range []string{"权限变更", "不设金额门槛", "当前 TRX 余额"} {
+	for _, want := range []string{"权限变更", "不设金额门槛", "账户名: 冷钱包一"} {
 		if !contains(permText, want) {
 			t.Fatalf("permission alert missing %q:\n%s", want, permText)
 		}

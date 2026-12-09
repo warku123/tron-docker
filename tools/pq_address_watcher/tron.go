@@ -27,7 +27,6 @@ var ErrAccountNotFound = errors.New("account not found")
 // AccountInfo is the subset of wallet/getaccount used in alert messages.
 type AccountInfo struct {
 	Address     string `json:"address"`
-	Balance     int64  `json:"balance"`
 	AccountName string `json:"account_name"`
 }
 
@@ -216,8 +215,8 @@ func (c *TRONClient) TransactionInfo(ctx context.Context, txID string) (*Transac
 	return &info, nil
 }
 
-// Account returns the account name and current TRX balance. A missing account
-// is reported as ErrAccountNotFound.
+// Account returns the account name. A missing account is reported as
+// ErrAccountNotFound.
 func (c *TRONClient) Account(ctx context.Context, addr string) (*AccountInfo, error) {
 	var info AccountInfo
 	req := struct {
@@ -231,51 +230,6 @@ func (c *TRONClient) Account(ctx context.Context, addr string) (*AccountInfo, er
 		return nil, ErrAccountNotFound
 	}
 	return &info, nil
-}
-
-// USDTBalance calls balanceOf(address) with a constant call. It requires a node
-// with constant-call support; callers must treat an error as "unknown", not as
-// a zero balance.
-func (c *TRONClient) USDTBalance(ctx context.Context, owner, contract string) (int64, error) {
-	ownerHex, err := Base58ToHexAddress(owner)
-	if err != nil {
-		return 0, err
-	}
-	contractHex, err := Base58ToHexAddress(contract)
-	if err != nil {
-		return 0, err
-	}
-	parameter := strings.Repeat("0", 24) + ownerHex[2:]
-	req := struct {
-		OwnerAddress     string `json:"owner_address"`
-		ContractAddress  string `json:"contract_address"`
-		FunctionSelector string `json:"function_selector"`
-		Parameter        string `json:"parameter"`
-		Visible          bool   `json:"visible"`
-	}{
-		OwnerAddress:     ownerHex,
-		ContractAddress:  contractHex,
-		FunctionSelector: "balanceOf(address)",
-		Parameter:        parameter,
-		Visible:          false,
-	}
-	var resp struct {
-		Result struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		} `json:"result"`
-		ConstantResult []string `json:"constant_result"`
-	}
-	if err := c.post(ctx, "/wallet/triggerconstantcontract", req, &resp); err != nil {
-		return 0, err
-	}
-	if len(resp.ConstantResult) == 0 {
-		if resp.Result.Code != "" {
-			return 0, fmt.Errorf("balanceOf constant call failed: %s", resp.Result.Code)
-		}
-		return 0, errors.New("balanceOf returned no constant result")
-	}
-	return parseHexAmount(resp.ConstantResult[0])
 }
 
 func truncate(s string, n int) string {
