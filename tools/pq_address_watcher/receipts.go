@@ -58,6 +58,7 @@ func receiptsByTxID(b *Block, infos []TransactionInfo) map[string]*TransactionIn
 // a watched account is reported even when a third party initiated it.
 func receiptActivities(b *Block, byID map[string]*TransactionInfo, wl *Watchlist, contract string) []Activity {
 	var out []Activity
+	contractHex, _ := Base58ToHexAddress(contract)
 	for _, tx := range b.Transactions {
 		info := byID[tx.TxID]
 		if info == nil {
@@ -77,11 +78,43 @@ func receiptActivities(b *Block, byID map[string]*TransactionInfo, wl *Watchlist
 				continue
 			}
 			a.Initiator = initiator
+			a.ApprovalDebit = isApprovalDebit(tx, contractHex, a.Owner)
 			out = append(out, a)
 		}
 		out = append(out, internalTRXActivities(tx, info, b, wl, initiator)...)
 	}
 	return out
+}
+
+// isApprovalDebit reports whether the transaction directly calls the USDT
+// contract with transferFrom(from, ...). Only then can the alert state that the
+// debit used a historical approval; a log emitted by another contract is not
+// enough to tell approval from a contract-initiated transfer.
+func isApprovalDebit(tx Transaction, contractHex, from string) bool {
+	if contractHex == "" || from == "" {
+		return false
+	}
+	for _, c := range tx.RawData.Contract {
+		if ContractTypeName(c) != "TriggerSmartContract" {
+			continue
+		}
+		var v callValue
+		if err := json.Unmarshal(c.Parameter.Value, &v); err != nil {
+			continue
+		}
+		if !strings.EqualFold(trimHexPrefix(v.ContractAddress), trimHexPrefix(contractHex)) {
+			continue
+		}
+		data := trimHexPrefix(v.Data)
+		if len(data) < 200 || !strings.EqualFold(data[:8], "23b872dd") {
+			continue
+		}
+		decoded, err := TopicAddressToBase58(data[8:72])
+		if err == nil && decoded == from {
+			return true
+		}
+	}
+	return false
 }
 
 func usdtActivityFromLog(tx Transaction, lg Log, index int, b *Block, contract string) (Activity, bool) {
@@ -324,7 +357,26 @@ func (w *ReceiptWorker) process(ctx context.Context, task ReceiptTask) {
 			missing++
 		}
 	}
-	for _, a := range receiptActivities(block, byID, w.wl, w.cfg.USDTContract) {
+	activities := receiptActivities(block, byID, w.wl, w.cfg.USDTContract)
+	if len(activities) > 0 {
+		// Re-check the height after reading receipts: a fork switch can make the
+		// response belong to another block with the same number.
+		verifyCtx, verifyCancel := context.WithTimeout(ctx, w.cfg.NodeTimeout())
+		current, verifyErr := w.src.BlockByNum(verifyCtx, task.BlockNum)
+		verifyCancel()
+		if verifyErr != nil {
+			w.log.Printf("receipt retry: cannot re-read block %d after receipts: %v", task.BlockNum, verifyErr)
+			w.fail(task, verifyErr)
+			return
+		}
+		if current.BlockID != task.BlockHash {
+			w.log.Printf("receipt retry: block %d changed while receipts were read, dropping task",
+				task.BlockNum)
+			w.store.CompleteReceiptTask(task.BlockNum, task.BlockHash, false)
+			return
+		}
+	}
+	for _, a := range activities {
 		if err := w.pipe.Handle(a); err != nil {
 			w.log.Printf("receipt retry: persist alert for block %d failed: %v", task.BlockNum, err)
 			w.fail(task, err)

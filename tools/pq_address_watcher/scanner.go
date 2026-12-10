@@ -271,13 +271,40 @@ func (s *Scanner) scanReceipts(ctx context.Context, b *Block) error {
 		}
 	}
 
-	for _, a := range receiptActivities(b, byID, s.wl, s.cfg.USDTContract) {
+	activities := receiptActivities(b, byID, s.wl, s.cfg.USDTContract)
+	if len(activities) == 0 {
+		return nil
+	}
+	// The node may have switched to a different block at this height while the
+	// receipts were being read. Re-read the block before attributing any log to
+	// it; a mismatch is left to the reorg rescan.
+	confirmed, err := s.confirmReceiptBlock(ctx, b)
+	if err != nil {
+		s.log.Printf("block %d cannot be re-read after receipts, queued for retry: %v", b.Number(), err)
+		return s.queueReceipts(b, "回执读取后无法复核区块")
+	}
+	if !confirmed {
+		s.log.Printf("block %d changed while its receipts were read; discarding receipt alerts and letting the rescan handle it", b.Number())
+		return nil
+	}
+	for _, a := range activities {
 		s.markRecheckSeen(a)
 		if err := s.pipe.Handle(a); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// confirmReceiptBlock re-reads a height after its receipts were fetched. It
+// closes the race where a fork switch makes the receipts belong to a different
+// block with the same number.
+func (s *Scanner) confirmReceiptBlock(ctx context.Context, b *Block) (bool, error) {
+	current, err := s.src.BlockByNum(ctx, b.Number())
+	if err != nil {
+		return false, fmt.Errorf("re-read block %d after receipts: %w", b.Number(), err)
+	}
+	return current.BlockID == b.BlockID, nil
 }
 
 // queueReceipts persists a retry for this block. When the backlog is full the

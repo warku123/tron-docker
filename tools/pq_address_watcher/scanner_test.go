@@ -483,3 +483,34 @@ func countCorrections(store *Store) int {
 	}
 	return n
 }
+
+func TestScannerDiscardsReceiptAlertsWhenBlockChangesDuringFetch(t *testing.T) {
+	call := smartContractCall("tx-scan-race", testHexA, testHexB)
+	chain := newFakeChain()
+	chain.put(makeChain(1, 10, "A", "A", map[int64]Transaction{10: call})...)
+	chain.infos["tx-scan-race"] = &TransactionInfo{
+		ID:          "tx-scan-race",
+		BlockNumber: 10,
+		Log:         []Log{usdtLog(testHexA, testHexB, 1_000_000)},
+	}
+
+	cfg := &Config{PollIntervalSeconds: 1, NodeTimeoutSecs: 15, USDTContract: DefaultUSDTContract}
+	store := testStore(t)
+	wl := testWatchlist(t)
+	pipe := receiptTestPipeline(cfg, wl, store)
+	race := &receiptRaceChain{fakeChain: chain, onReceipt: func() {
+		chain.replace(makeBlock(10, "B", "A", call))
+	}}
+	scanner := NewScanner(cfg, race, race, wl, store, pipe, log.New(io.Discard, "", 0))
+
+	scanUntilCaughtUp(t, scanner)
+
+	notified := store.Snapshot().Notified
+	if len(notified) != 1 {
+		t.Fatalf("notified = %+v, want one alert on the replacement block", notified)
+	}
+	if notified[0].BlockHash != fakeHash(10, "B") {
+		t.Fatalf("alert attributed to block %s, want the replacement block %s",
+			notified[0].BlockHash, fakeHash(10, "B"))
+	}
+}

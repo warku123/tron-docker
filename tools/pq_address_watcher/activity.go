@@ -34,6 +34,9 @@ type Activity struct {
 	Result        string
 	Note          string
 	Source        string
+	// ApprovalDebit is set only when the transaction directly calls the
+	// configured USDT contract with transferFrom(from, to, amount).
+	ApprovalDebit bool
 }
 
 func activityKey(txID string, contractIndex int, blockHash string) string {
@@ -186,15 +189,28 @@ func activityAmountText(a Activity) string {
 	}
 }
 
+func activityFailed(a Activity) bool {
+	return a.Result != "" && a.Result != "SUCCESS"
+}
+
 func formatAlert(a Activity, snap accountSnapshot) string {
 	var b strings.Builder
+	failed := activityFailed(a)
 	switch a.Kind {
 	case KindPermissionUpdate:
 		b.WriteString(":warning: *PQ 候选账户权限变更（已打包，未固化）*\n")
 	case KindUSDTTransfer:
-		b.WriteString(":rotating_light: *PQ 候选账户 USDT 转出（已打包，未固化）*\n")
+		if failed {
+			b.WriteString(":warning: *PQ 候选账户 USDT 转出尝试（执行失败，未生效）*\n")
+		} else {
+			b.WriteString(":rotating_light: *PQ 候选账户 USDT 转出（已打包，未固化）*\n")
+		}
 	default:
-		b.WriteString(":rotating_light: *PQ 候选账户 TRX 转出（已打包，未固化）*\n")
+		if failed {
+			b.WriteString(":warning: *PQ 候选账户 TRX 转出尝试（执行失败，未生效）*\n")
+		} else {
+			b.WriteString(":rotating_light: *PQ 候选账户 TRX 转出（已打包，未固化）*\n")
+		}
 	}
 	fmt.Fprintf(&b, "> 地址: `%s`\n", a.Owner)
 	name := snap.Name
@@ -214,8 +230,19 @@ func formatAlert(a Activity, snap accountSnapshot) string {
 	if a.Note != "" {
 		fmt.Fprintf(&b, "> 说明: %s\n", a.Note)
 	}
-	if a.Kind == KindUSDTTransfer && a.Initiator != "" && a.Initiator != a.Owner {
-		b.WriteString("> 说明: 该笔转出由交易发起方通过历史授权代扣完成，并非账户持有人直接发起。\n")
+	if failed && a.Kind != KindPermissionUpdate {
+		if a.Kind == KindUSDTTransfer {
+			b.WriteString("> 说明: 交易执行失败，该笔 USDT 转出未生效，请核实。\n")
+		} else {
+			b.WriteString("> 说明: 交易执行失败，资金未转出（状态已回滚）。\n")
+		}
+	}
+	if a.Kind == KindUSDTTransfer && !failed && a.Initiator != "" && a.Initiator != a.Owner {
+		if a.ApprovalDebit {
+			b.WriteString("> 说明: 该笔转出由交易发起方通过历史授权代扣完成，并非账户持有人直接发起。\n")
+		} else {
+			b.WriteString("> 说明: 该笔转出由其他地址发起，可能通过合约调用或授权代扣完成，请与账户所有者核实。\n")
+		}
 	}
 	if a.To != "" {
 		fmt.Fprintf(&b, "> 对方地址: `%s`\n", a.To)
@@ -225,7 +252,7 @@ func formatAlert(a Activity, snap accountSnapshot) string {
 	fmt.Fprintf(&b, "> 时间: %s（来源: %s）\n",
 		time.UnixMilli(a.BlockTimeMS).UTC().Format("2006-01-02 15:04:05 MST"), a.Source)
 	if a.Kind == KindPermissionUpdate {
-		if a.Result != "" && a.Result != "SUCCESS" {
+		if failed {
 			b.WriteString("> 说明: 交易未成功，权限变更未生效。\n")
 		} else {
 			b.WriteString("> 说明: 权限变更不设金额门槛，请与账户所有者核实。\n")
@@ -236,14 +263,27 @@ func formatAlert(a Activity, snap accountSnapshot) string {
 
 // phoneAlertText is a short Chinese summary suitable for text-to-speech.
 func phoneAlertText(a Activity) string {
+	failed := activityFailed(a)
 	switch a.Kind {
 	case KindTRXTransfer:
+		if failed {
+			return fmt.Sprintf("PQ 告警：地址 %s 在区块 %d 尝试转出 %s TRX，交易执行失败，未生效。交易 %s。",
+				a.Owner, a.BlockNum, formatTRX(a.AmountSun), a.TxID)
+		}
 		return fmt.Sprintf("PQ 告警：地址 %s 在区块 %d 转出 %s TRX。交易 %s。",
 			a.Owner, a.BlockNum, formatTRX(a.AmountSun), a.TxID)
 	case KindUSDTTransfer:
+		if failed {
+			return fmt.Sprintf("PQ 告警：地址 %s 在区块 %d 尝试转出 %s USDT，交易执行失败，未生效。交易 %s。",
+				a.Owner, a.BlockNum, formatUSDT(a.AmountUSDT), a.TxID)
+		}
 		return fmt.Sprintf("PQ 告警：地址 %s 在区块 %d 转出 %s USDT。交易 %s。",
 			a.Owner, a.BlockNum, formatUSDT(a.AmountUSDT), a.TxID)
 	case KindPermissionUpdate:
+		if failed {
+			return fmt.Sprintf("PQ 告警：地址 %s 在区块 %d 提交权限变更，交易执行失败，未生效。交易 %s。",
+				a.Owner, a.BlockNum, a.TxID)
+		}
 		return fmt.Sprintf("PQ 告警：地址 %s 在区块 %d 提交权限变更。交易 %s。",
 			a.Owner, a.BlockNum, a.TxID)
 	default:

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"strings"
@@ -72,8 +73,24 @@ func TestScannerDoesNotBlockWhenReceiptsMissing(t *testing.T) {
 	}
 }
 
+func usdtTransferFromCall(txID, ownerHex, contractHex, fromHex, toHex string, amount uint64) Transaction {
+	value, _ := json.Marshal(map[string]any{
+		"owner_address":    ownerHex,
+		"contract_address": contractHex,
+		"data": "23b872dd" + topicWord(fromHex) + topicWord(toHex) +
+			fmt.Sprintf("%064x", amount),
+	})
+	tx := Transaction{TxID: txID}
+	tx.Ret = []Ret{{ContractRet: "SUCCESS"}}
+	tx.RawData.Contract = []Contract{{
+		Type:      "TriggerSmartContract",
+		Parameter: Parameter{Value: value},
+	}}
+	return tx
+}
+
 func TestReceiptWorkerReportsThirdPartyAuthorizedUSDTDebit(t *testing.T) {
-	block := makeBlock(70, "A", "A", smartContractCall("tx-pull", testHexC, testHexA))
+	block := makeBlock(70, "A", "A", usdtTransferFromCall("tx-pull", testHexC, testHexA, testHexA, testHexB, 1_500_000))
 	chain := newFakeChain()
 	chain.put(block)
 	chain.infos["tx-pull"] = &TransactionInfo{
@@ -99,10 +116,45 @@ func TestReceiptWorkerReportsThirdPartyAuthorizedUSDTDebit(t *testing.T) {
 		t.Fatalf("outbox = %d, want one alert for the watched sender", len(st.Outbox))
 	}
 	text := st.Outbox[0].Text
-	for _, want := range []string{"USDT 转出", "1.5 USDT", "交易发起方", "授权代扣"} {
+	for _, want := range []string{"USDT 转出", "1.5 USDT", "交易发起方", "历史授权代扣完成"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("alert missing %q:\n%s", want, text)
 		}
+	}
+}
+
+func TestUSDTAlertDoesNotClaimApprovalForGenericCaller(t *testing.T) {
+	block := makeBlock(75, "A", "A", smartContractCall("tx-call", testHexC, testHexA))
+	chain := newFakeChain()
+	chain.put(block)
+	chain.infos["tx-call"] = &TransactionInfo{
+		ID:          "tx-call",
+		BlockNumber: 75,
+		Log:         []Log{usdtLog(testHexA, testHexB, 1_500_000)},
+	}
+
+	cfg := &Config{PollIntervalSeconds: 1, NodeTimeoutSecs: 15, USDTContract: DefaultUSDTContract}
+	store := testStore(t)
+	wl := testWatchlist(t)
+	pipe := receiptTestPipeline(cfg, wl, store)
+	worker := NewReceiptWorker(cfg, chain, wl, store, pipe, log.New(io.Discard, "", 0))
+
+	if _, _, err := store.EnqueueReceiptTask(75, block.BlockID); err != nil {
+		t.Fatal(err)
+	}
+	tasks := store.DueReceiptTasks(time.Now().Unix(), 1)
+	worker.process(context.Background(), tasks[0])
+
+	st := store.Snapshot()
+	if len(st.Outbox) != 1 {
+		t.Fatalf("outbox = %d, want one alert", len(st.Outbox))
+	}
+	text := st.Outbox[0].Text
+	if strings.Contains(text, "历史授权代扣完成") {
+		t.Fatalf("a generic caller must not be labelled as an approval debit: %s", text)
+	}
+	if !strings.Contains(text, "其他地址发起") {
+		t.Fatalf("alert should ask to verify the initiator: %s", text)
 	}
 }
 
@@ -205,5 +257,54 @@ func TestInferredUSDTTransfersFromCalldata(t *testing.T) {
 	}
 	if !strings.Contains(lines[1], "5 USDT") {
 		t.Fatalf("unexpected transferFrom line: %s", lines[1])
+	}
+}
+
+type receiptRaceChain struct {
+	*fakeChain
+	onReceipt func()
+}
+
+func (r *receiptRaceChain) TransactionInfoByBlockNum(ctx context.Context, num int64) ([]TransactionInfo, error) {
+	if r.onReceipt != nil {
+		r.onReceipt()
+	}
+	return r.fakeChain.TransactionInfoByBlockNum(ctx, num)
+}
+
+func TestReceiptWorkerDropsTaskWhenBlockChangesDuringReceiptFetch(t *testing.T) {
+	call := smartContractCall("tx-worker-race", testHexA, testHexB)
+	blockA := makeBlock(95, "A", "A", call)
+	chain := newFakeChain()
+	chain.put(blockA)
+	chain.infos["tx-worker-race"] = &TransactionInfo{
+		ID:          "tx-worker-race",
+		BlockNumber: 95,
+		Log:         []Log{usdtLog(testHexA, testHexB, 1_000_000)},
+	}
+
+	cfg := &Config{PollIntervalSeconds: 1, NodeTimeoutSecs: 15, USDTContract: DefaultUSDTContract}
+	store := testStore(t)
+	wl := testWatchlist(t)
+	pipe := receiptTestPipeline(cfg, wl, store)
+	race := &receiptRaceChain{fakeChain: chain, onReceipt: func() {
+		chain.replace(makeBlock(95, "B", "A", call))
+	}}
+	worker := NewReceiptWorker(cfg, race, wl, store, pipe, log.New(io.Discard, "", 0))
+
+	if _, _, err := store.EnqueueReceiptTask(95, blockA.BlockID); err != nil {
+		t.Fatal(err)
+	}
+	tasks := store.DueReceiptTasks(time.Now().Unix(), 1)
+	if len(tasks) != 1 {
+		t.Fatalf("receipt tasks = %d, want 1", len(tasks))
+	}
+	worker.process(context.Background(), tasks[0])
+
+	if pending, _ := store.Stats(); pending != 0 {
+		t.Fatalf("outbox = %d, want no alert attributed to the replaced block", pending)
+	}
+	if tasks, _ := store.ReceiptStats(); tasks != 0 {
+		t.Fatalf("receipt tasks = %d, want the stale task dropped", tasks)
 	}
 }

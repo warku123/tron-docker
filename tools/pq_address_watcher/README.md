@@ -25,9 +25,12 @@ solidification.
 3. **Receipt scanner** — for every block that contains a contract call, reads
    all receipts with `wallet/gettransactioninfobyblocknum`, decodes every USDT
    `Transfer` log by its actual sender, and adds internal TRX transfers. This is
-   what catches a watched account being debited by `transferFrom`. If receipts
-   are not available yet, the block is queued and retried in the background; the
-   block cursor still advances so TRX and permission alerts keep flowing.
+   what catches a watched account being debited by `transferFrom`. The block is
+   re-read before any log is attributed to it, so a fork switch during the
+   receipt request cannot attach the new block's logs to the old block. If
+   receipts are not available yet, the block is queued and retried in the
+   background; the block cursor still advances so TRX and permission alerts keep
+   flowing.
 4. **Coverage-gap alerts** — if a block keeps failing receipt lookup, the
    watcher sends one message saying that the block's USDT/internal-TRX coverage
    could not be verified. The message lists watched contract calls and any USDT
@@ -127,12 +130,14 @@ webhook secret, so `config.json` is git-ignored.
 |---|---|
 | Watched address sends TRX at or above its `min_trx` | Alert |
 | Watched address sends TRX below its `min_trx` | Local log only |
-| Watched address sends TRX by calling a contract (`call_value`) | Alert, labelled as attached to the call |
+| Watched address sends TRX by calling a contract (`call_value`) | Alert, labelled as attached to the call; a failed execution is reported as an attempt that did not move funds |
 | Watched address sends TRX through an internal contract transfer | Alert when the node stores internal transactions |
 | Watched address sends USDT at or above its `min_usdt` | Alert |
 | Watched address sends USDT below its `min_usdt` | Local log only |
-| Third party debits watched USDT via an approval (`transferFrom`) | Alert, showing the transaction initiator separately |
+| Third party debits watched USDT via an approval (`transferFrom`) | Alert, showing the transaction initiator separately and confirming the approval only when the calldata is `transferFrom` |
+| Another address triggers a contract that sends watched USDT | Alert; the message asks to verify instead of claiming an approval debit |
 | Watched address submits an account permission update | Alert, regardless of amount |
+| TRX or USDT transfer transaction fails on chain | Alert as an attempt, with `result` shown and a note that it did not take effect |
 | Permission update transaction fails on chain | Alert, with `result` shown and a note that it did not take effect |
 | Watched address only receives a transfer | Never reported |
 | Other TRC20, TRC10, staking, voting, fees | Never reported |
@@ -141,9 +146,11 @@ webhook secret, so `config.json` is git-ignored.
 Alerts are in Chinese and include the account name from `getaccount` (or
 `未设置`, `未激活`, `查询失败` when appropriate) together with the outgoing
 amount, counterparty, transaction id, block height, execution result and time.
-When a third party initiated the transfer, the alert also shows
-`交易发起方` and states that the debit used a historical approval. Balance
-lookups are not performed.
+A failed TRX or USDT transaction is reported as an attempt and explicitly marked
+as not effective. When another address initiated the transfer, the alert also
+shows `交易发起方`; it states that a historical approval was used only when the
+calldata is a direct USDT `transferFrom`, otherwise it asks the operator to
+verify. Balance lookups are not performed.
 
 An alert means "candidate account activity", not proof of a PQ attack.
 
@@ -278,11 +285,11 @@ go test ./...
 
 The tests cover address encoding, CSV parsing, per-address thresholds and hot
 reload, TRX and USDT activity classification, attached and internal TRX,
-third-party authorized USDT debits, receipt retry and coverage gaps, account
-enrichment and Chinese alert formatting, dedupe, event delivery order, webhook
-retry and URL redaction, outbox persistence and rollback, receipt-task
-persistence, gap backfill, same-height forks, late realtime alerts and
-permission updates.
+failed-transfer wording, third-party authorized USDT debits, receipt retry and
+coverage gaps, receipt/block fork races, account enrichment and Chinese alert
+formatting, dedupe, event delivery order, webhook retry and URL redaction,
+outbox persistence and rollback, receipt-task persistence, gap backfill,
+same-height forks, late realtime alerts and permission updates.
 
 ### Live webhook test
 

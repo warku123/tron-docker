@@ -378,3 +378,23 @@ func TestBlockActivitiesReportsAttachedTRX(t *testing.T) {
 		t.Fatalf("unexpected deployment activity: %+v", acts[1])
 	}
 }
+
+func TestFailedTransferAlertIsNotReportedAsCompleted(t *testing.T) {
+	a := Activity{
+		TxID: "tx-failed", BlockNum: 200, BlockHash: "h",
+		BlockTimeMS: time.Now().UnixMilli(), Owner: testAddrA, To: testAddrB,
+		Kind: KindTRXTransfer, AmountSun: 3_000_000, Result: "REVERT", Source: "scan",
+	}
+	text := formatAlert(a, accountSnapshot{Name: "冷钱包一"})
+	for _, want := range []string{"TRX 转出尝试", "执行失败", "未生效", "资金未转出", "结果: REVERT"} {
+		if !contains(text, want) {
+			t.Fatalf("failed transfer alert missing %q:\n%s", want, text)
+		}
+	}
+	if contains(text, "TRX 转出（已打包，未固化）") {
+		t.Fatalf("failed transfer must not be presented as a completed transfer:\n%s", text)
+	}
+	if phone := phoneAlertText(a); !contains(phone, "执行失败") || !contains(phone, "未生效") {
+		t.Fatalf("failed transfer phone text = %q", phone)
+	}
+}
