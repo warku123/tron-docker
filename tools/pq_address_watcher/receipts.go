@@ -195,8 +195,15 @@ func inferredUSDTTransfers(b *Block, wl *Watchlist, contract string) []string {
 // topicWordFromHex turns a 21-byte hex address into a 32-byte log word.
 func topicWordFromHex(addr string) string {
 	s := trimHexPrefix(addr)
-	if len(s) == 42 && strings.HasPrefix(s, "41") {
+	switch {
+	case len(s) == 42 && strings.HasPrefix(s, "41"):
 		s = s[2:]
+	case len(s) == 40:
+	default:
+		return ""
+	}
+	if len(s) == 0 {
+		return ""
 	}
 	return strings.Repeat("0", 64-len(s)) + s
 }
