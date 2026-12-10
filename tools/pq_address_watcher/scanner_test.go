@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakeChain struct {
@@ -66,14 +67,20 @@ func (f *fakeChain) BlockByNum(ctx context.Context, num int64) (*Block, error) {
 	return b, nil
 }
 
-func (f *fakeChain) TransactionInfo(ctx context.Context, txID string) (*TransactionInfo, error) {
+func (f *fakeChain) TransactionInfoByBlockNum(ctx context.Context, num int64) ([]TransactionInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	info, ok := f.infos[txID]
+	b, ok := f.blocks[num]
 	if !ok {
-		return nil, ErrTransactionInfoNotFound
+		return nil, ErrBlockNotFound
 	}
-	return info, nil
+	var out []TransactionInfo
+	for _, tx := range b.Transactions {
+		if info, ok := f.infos[tx.TxID]; ok {
+			out = append(out, *info)
+		}
+	}
+	return out, nil
 }
 
 func fakeHash(num int64, fork string) string {
@@ -147,7 +154,7 @@ func newTestScannerWithWatchlist(t *testing.T, chain *fakeChain, store *Store, c
 	t.Helper()
 	notifier := NewNotifier(cfg, store, log.New(io.Discard, "", 0))
 	pipe := NewPipeline(cfg, wl, store, notifier, nil, log.New(io.Discard, "", 0))
-	return NewScanner(cfg, chain, wl, store, pipe, log.New(io.Discard, "", 0))
+	return NewScanner(cfg, chain, chain, wl, store, pipe, log.New(io.Discard, "", 0))
 }
 
 func newTestScanner(t *testing.T, chain *fakeChain, store *Store, cfg *Config) *Scanner {
@@ -429,6 +436,41 @@ func TestScannerKeepsAlertsWhenTransactionSurvivesReorg(t *testing.T) {
 	scanUntilCaughtUp(t, scanner)
 	if corrections := countCorrections(store); corrections != 0 {
 		t.Fatalf("unexpected correction for a transaction that survived: %d", corrections)
+	}
+}
+
+func TestScannerCorrectsLateRealtimeAlertAtTip(t *testing.T) {
+	chain := newFakeChain()
+	chain.put(makeChain(1, 10, "A", "A", nil)...)
+
+	cfg := &Config{PollIntervalSeconds: 1}
+	store := testStore(t)
+	scanner := newTestScanner(t, chain, store, cfg)
+	scanUntilCaughtUp(t, scanner)
+
+	// The realtime subscriber writes the alert only after the scanner already
+	// processed this height on the canonical fork.
+	oldHash := fakeHash(10, "OLD")
+	if _, err := store.EnqueueAlert(Activity{
+		Key: activityKey("tx-late", 0, oldHash), TxID: "tx-late", BlockNum: 10,
+		BlockHash: oldHash, Owner: testAddrA, Kind: KindTRXTransfer, AmountSun: 500_000_000,
+	}, "alert", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	caughtUp, err := scanner.Step(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !caughtUp {
+		t.Fatal("scanner should still be caught up")
+	}
+	if corrections := countCorrections(store); corrections != 1 {
+		t.Fatalf("corrections = %d, want 1 for the late realtime alert", corrections)
+	}
+	due := store.Due(time.Now().Unix(), 10)
+	if len(due) != 1 || due[0].Kind != "alert" {
+		t.Fatalf("due = %+v, the correction must not overtake the alert", due)
 	}
 }
 

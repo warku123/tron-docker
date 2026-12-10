@@ -78,6 +78,36 @@ func (p *Pipeline) Handle(a Activity) error {
 	return nil
 }
 
+// EnqueueGap reports that a block's contract receipts could not be read. It is
+// persisted through the same outbox as alerts so a restart cannot drop it.
+func (p *Pipeline) EnqueueGap(num int64, hash string, txids, inferred []string, reason string) error {
+	return p.EnqueueGapKeyed(fmt.Sprintf("receipt-gap:%d:%s", num, hash), num, hash, txids, inferred, reason)
+}
+
+// EnqueueGapKeyed is EnqueueGap with an explicit dedupe key, used to collapse a
+// sustained backlog into one notice instead of one alert per block.
+func (p *Pipeline) EnqueueGapKeyed(key string, num int64, hash string, txids, inferred []string, reason string) error {
+	phoneText := ""
+	if p.cfg.PhoneAlertURL != "" {
+		phoneText = formatReceiptGapPhone(num)
+	}
+	queued, err := p.store.EnqueueAlert(Activity{
+		Key:       key,
+		BlockNum:  num,
+		BlockHash: hash,
+		Kind:      KindReceiptGap,
+		Source:    "scan",
+	}, formatReceiptGap(num, hash, txids, inferred, reason), phoneText)
+	if err != nil {
+		return fmt.Errorf("persist receipt gap for block %d: %w", num, err)
+	}
+	if queued {
+		p.log.Printf("合约回执缺口已入队: block=%d tx=%d reason=%s", num, len(txids), reason)
+		p.notifier.Kick()
+	}
+	return nil
+}
+
 // snapshot fetches the account name for the alert. A failed lookup must never
 // suppress the alert; it is shown as unknown instead.
 func (p *Pipeline) snapshot(a Activity) accountSnapshot {

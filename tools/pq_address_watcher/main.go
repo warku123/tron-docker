@@ -57,12 +57,14 @@ func main() {
 	notifier := NewNotifier(cfg, store, logger)
 	client := NewTRONClient(cfg.NodeHTTP, cfg.NodeTimeout())
 	pipe := NewPipeline(cfg, wl, store, notifier, client, logger)
-	scanner := NewScanner(cfg, client, wl, store, pipe, logger)
+	scanner := NewScanner(cfg, client, client, wl, store, pipe, logger)
+	receipts := NewReceiptWorker(cfg, client, wl, store, pipe, logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	go notifier.Run(ctx)
+	go receipts.Run(ctx)
 	if cfg.ZMQEndpoint != "" {
 		subscriber := NewRealtimeSubscriber(cfg, wl, store, pipe, logger)
 		go subscriber.Run(ctx)
@@ -150,6 +152,7 @@ func runHealth(configPath, watchlistPath string) int {
 
 	st := store.Snapshot()
 	pending, oldest := store.Stats()
+	receiptPending, receiptOldest := store.ReceiptStats()
 	now := time.Now().Unix()
 	lastScan := st.LastScanAt
 	if lastScan == 0 {
@@ -166,10 +169,13 @@ func runHealth(configPath, watchlistPath string) int {
 	}
 
 	// A healthy watcher has a recent cursor update, a small lag and no
-	// long-stuck outbox. The state file's UpdatedAt is deliberately not used:
-	// webhook retries also touch it.
+	// long-stuck outbox or receipt backlog. The state file's UpdatedAt is
+	// deliberately not used: webhook retries also touch it.
 	ok := st.LastBlockNum > 0 && stateAge <= maxAge && lag <= 120
 	if pending > 0 && oldest > 0 && now-oldest > 600 {
+		ok = false
+	}
+	if receiptPending > 0 && receiptOldest > 0 && now-receiptOldest > 900 {
 		ok = false
 	}
 
@@ -181,6 +187,8 @@ func runHealth(configPath, watchlistPath string) int {
 		"last_scan_age_seconds":  stateAge,
 		"outbox":                 pending,
 		"oldest_outbox_age_s":    oldestAge(now, oldest),
+		"receipt_backlog":        receiptPending,
+		"oldest_receipt_age_s":   oldestAge(now, receiptOldest),
 		"watchlist_addresses":    st.WatchlistCount,
 		"watchlist_version":      st.WatchlistVersion,
 		"watchlist_file_version": wl.Version(),

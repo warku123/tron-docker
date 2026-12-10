@@ -11,8 +11,11 @@ services:
       # Mount the directory, not the two files: an atomic edit/rename on the
       # host is then visible to the watcher's hot reload.
       - ./:/app/conf:ro
-      - ./data:/app/data
-      - ./logs:/app/logs
+      # Named volumes keep the non-root container able to write state on Linux.
+      # Bind-mounting a host directory that Docker creates as root makes the
+      # cursor and outbox unwritable.
+      - watcher-data:/app/data
+      - watcher-logs:/app/logs
     command:
       - "-config"
       - "/app/conf/config.json"
@@ -31,3 +34,7 @@ services:
       timeout: 10s
       retries: 3
       start_period: 30s
+
+volumes:
+  watcher-data:
+  watcher-logs:

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -14,7 +15,6 @@ import (
 type BlockSource interface {
 	NowBlock(ctx context.Context) (*Block, error)
 	BlockByNum(ctx context.Context, num int64) (*Block, error)
-	TransactionInfo(ctx context.Context, txID string) (*TransactionInfo, error)
 }
 
 type recheckState struct {
@@ -27,31 +27,35 @@ type recheckState struct {
 // Scanner follows the chain block by block. It is the authoritative source of
 // alerts: the realtime subscriber only makes delivery faster.
 type Scanner struct {
-	cfg   *Config
-	src   BlockSource
-	wl    *Watchlist
-	store *Store
-	pipe  *Pipeline
-	log   *log.Logger
+	cfg      *Config
+	src      BlockSource
+	receipts ReceiptSource
+	wl       *Watchlist
+	store    *Store
+	pipe     *Pipeline
+	log      *log.Logger
 
 	cursor          int64
 	lastHash        string
 	recent          []BlockRef
 	recheck         *recheckState
+	reconciled      map[int64]string
 	initialized     bool
 	lastStatus      time.Time
 	lastPersist     time.Time
 	persistInterval time.Duration
 }
 
-func NewScanner(cfg *Config, src BlockSource, wl *Watchlist, store *Store, pipe *Pipeline, logger *log.Logger) *Scanner {
+func NewScanner(cfg *Config, src BlockSource, receipts ReceiptSource, wl *Watchlist, store *Store, pipe *Pipeline, logger *log.Logger) *Scanner {
 	return &Scanner{
 		cfg:             cfg,
 		src:             src,
+		receipts:        receipts,
 		wl:              wl,
 		store:           store,
 		pipe:            pipe,
 		log:             logger,
+		reconciled:      map[int64]string{},
 		persistInterval: 30 * time.Second,
 	}
 }
@@ -106,6 +110,11 @@ func (s *Scanner) Step(ctx context.Context) (bool, error) {
 		if s.lastHash != "" && head.BlockID != s.lastHash {
 			return false, s.handleReorg(ctx, head.Number())
 		}
+		// A realtime alert can be written after this height was scanned. Keep
+		// checking recent alerts against the canonical chain, not only once.
+		if err := s.reconcileRecent(ctx, head); err != nil {
+			return false, err
+		}
 		if s.recheck != nil && s.cursor >= s.recheck.until {
 			s.finishRecheck()
 		}
@@ -136,6 +145,8 @@ func (s *Scanner) Step(ctx context.Context) (bool, error) {
 	if len(s.recent) > maxRecent {
 		s.recent = s.recent[len(s.recent)-maxRecent:]
 	}
+	s.reconciled[s.cursor] = s.lastHash
+	s.pruneReconciled()
 	if err := s.store.SetCursor(s.cursor, s.lastHash, s.recent, head.Number()); err != nil {
 		return false, err
 	}
@@ -204,17 +215,64 @@ func (s *Scanner) processBlock(ctx context.Context, b *Block) error {
 	if err := s.reconcileBlockAlerts(b); err != nil {
 		return err
 	}
+
+	// Block-body activity is persisted before receipts are touched. A missing
+	// receipt must never delay or drop a TRX or permission alert.
 	activities := blockActivities(b, s.wl)
-	usdt, err := s.usdtActivities(ctx, b)
-	if err != nil {
+	for _, a := range activities {
+		s.markRecheckSeen(a)
+		if err := s.pipe.Handle(a); err != nil {
+			return err
+		}
+	}
+
+	if err := s.scanReceipts(ctx, b); err != nil {
 		return err
 	}
-	activities = append(activities, usdt...)
-	for _, a := range activities {
-		if s.recheck != nil {
-			s.recheck.seen[a.Key] = struct{}{}
-			s.recheck.seenTx[a.TxID] = struct{}{}
+	s.reconciled[b.Number()] = b.BlockID
+	return nil
+}
+
+func (s *Scanner) markRecheckSeen(a Activity) {
+	if s.recheck == nil {
+		return
+	}
+	s.recheck.seen[a.Key] = struct{}{}
+	s.recheck.seenTx[a.TxID] = struct{}{}
+}
+
+// scanReceipts reads every receipt in the block in one request and decodes USDT
+// transfers by the log's actual sender, so a third-party authorized debit is
+// reported too. A node or storage failure only queues the block for retry; the
+// cursor still advances and later blocks keep flowing.
+func (s *Scanner) scanReceipts(ctx context.Context, b *Block) error {
+	if !blockHasContractCalls(b) {
+		return nil
+	}
+	infos, err := s.receipts.TransactionInfoByBlockNum(ctx, b.Number())
+	if err != nil {
+		s.log.Printf("block %d receipts unavailable, queued for retry: %v", b.Number(), err)
+		return s.queueReceipts(b, err.Error())
+	}
+
+	byID := receiptsByTxID(b, infos)
+	missing := false
+	for _, tx := range b.Transactions {
+		if _, ok := byID[tx.TxID]; !ok {
+			missing = true
+			break
 		}
+	}
+	if missing {
+		s.log.Printf("block %d receipts incomplete (%d of %d), queued for retry",
+			b.Number(), len(infos), len(b.Transactions))
+		if err := s.queueReceipts(b, "回执不完整"); err != nil {
+			return err
+		}
+	}
+
+	for _, a := range receiptActivities(b, byID, s.wl, s.cfg.USDTContract) {
+		s.markRecheckSeen(a)
 		if err := s.pipe.Handle(a); err != nil {
 			return err
 		}
@@ -222,123 +280,24 @@ func (s *Scanner) processBlock(ctx context.Context, b *Block) error {
 	return nil
 }
 
-// usdtActivities fetches transaction info only for watched addresses that
-// initiate a contract call, then decodes USDT Transfer logs. Calling
-// gettransactioninfobyid for every contract call in every block would be far
-// too expensive; the watchlist makes the candidate set tiny.
-func (s *Scanner) usdtActivities(ctx context.Context, b *Block) ([]Activity, error) {
-	var out []Activity
-	for _, tx := range b.Transactions {
-		owner, ok := transactionOwner(tx)
-		if !ok {
-			continue
-		}
-		if _, watched := s.wl.Lookup(owner); !watched {
-			continue
-		}
-		if !hasSmartContractCall(tx) {
-			continue
-		}
-		info, err := s.src.TransactionInfo(ctx, tx.TxID)
-		if err != nil {
-			return nil, fmt.Errorf("transaction info %s: %w", tx.TxID, err)
-		}
-		for li, lg := range info.Log {
-			a, ok := usdtActivityFromLog(tx, lg, li, b, s.cfg.USDTContract)
-			if !ok {
-				continue
-			}
-			if _, watched := s.wl.Lookup(a.Owner); !watched {
-				continue
-			}
-			out = append(out, a)
-		}
-	}
-	return out, nil
-}
-
-func transactionOwner(tx Transaction) (string, bool) {
-	for _, c := range tx.RawData.Contract {
-		var value ownerOnlyValue
-		if err := json.Unmarshal(c.Parameter.Value, &value); err != nil {
-			continue
-		}
-		if value.OwnerAddress == "" {
-			continue
-		}
-		owner, err := HexAddressToBase58(value.OwnerAddress)
-		if err != nil {
-			continue
-		}
-		return owner, true
-	}
-	return "", false
-}
-
-func hasSmartContractCall(tx Transaction) bool {
-	for _, c := range tx.RawData.Contract {
-		if ContractTypeName(c) == "TriggerSmartContract" {
-			return true
-		}
-	}
-	return false
-}
-
-const usdtTransferTopic = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
-
-func usdtActivityFromLog(tx Transaction, lg Log, index int, b *Block, contract string) (Activity, bool) {
-	logContract, err := LogAddressToBase58(lg.Address)
-	if err != nil || logContract != contract {
-		return Activity{}, false
-	}
-	if len(lg.Topics) < 3 || !strings.EqualFold(trimHexPrefix(lg.Topics[0]), usdtTransferTopic) {
-		return Activity{}, false
-	}
-	from, err := TopicAddressToBase58(lg.Topics[1])
+// queueReceipts persists a retry for this block. When the backlog is full the
+// oldest gap is dropped, and that loss is reported instead of hidden.
+func (s *Scanner) queueReceipts(b *Block, reason string) error {
+	dropped, didDrop, err := s.store.EnqueueReceiptTask(b.Number(), b.BlockID)
 	if err != nil {
-		return Activity{}, false
+		return err
 	}
-	to, err := TopicAddressToBase58(lg.Topics[2])
-	if err != nil {
-		return Activity{}, false
+	if didDrop {
+		key := "receipt-overflow:" + time.Now().UTC().Format("20060102")
+		if err := s.pipe.EnqueueGapKeyed(key, dropped.BlockNum, dropped.BlockHash, nil, nil,
+			"回执补查队列已满，最早未核实的区块已被移出队列；节点可能未保存交易回执"); err != nil {
+			return err
+		}
 	}
-	amount, err := parseHexAmount(lg.Data)
-	if err != nil {
-		return Activity{}, false
+	if !didDrop && reason != "" {
+		s.log.Printf("queued receipt task for block %d: %s", b.Number(), reason)
 	}
-	return Activity{
-		Key:          fmt.Sprintf("%s:usdt:%d:%s", tx.TxID, index, b.BlockID),
-		TxID:         tx.TxID,
-		BlockNum:     b.Number(),
-		BlockHash:    b.BlockID,
-		BlockTimeMS:  b.TimestampMS(),
-		Owner:        from,
-		To:           to,
-		ContractType: "TriggerSmartContract",
-		Kind:         KindUSDTTransfer,
-		AmountUSDT:   amount,
-		Result:       tx.Result(),
-		Source:       "scan",
-	}, true
-}
-
-func trimHexPrefix(s string) string {
-	return strings.TrimPrefix(strings.TrimPrefix(s, "0x"), "0X")
-}
-
-func parseHexAmount(raw string) (int64, error) {
-	s := trimHexPrefix(strings.TrimSpace(raw))
-	if s == "" {
-		return 0, fmt.Errorf("empty amount")
-	}
-	value, err := strconv.ParseUint(s, 16, 64)
-	if err != nil {
-		return 0, err
-	}
-	if value > uint64(1<<63-1) {
-		return 0, fmt.Errorf("amount overflows int64")
-	}
-	return int64(value), nil
+	return nil
 }
 
 func (s *Scanner) reconcileBlockAlerts(b *Block) error {
@@ -352,6 +311,11 @@ func (s *Scanner) reconcileBlockAlerts(b *Block) error {
 	}
 	for _, rec := range records {
 		if rec.Corrected || rec.BlockHash == b.BlockID {
+			continue
+		}
+		// Coverage-gap notices describe a range, not a transaction, and need no
+		// rollback correction.
+		if rec.Kind == KindReceiptGap {
 			continue
 		}
 		// The transaction may have been re-packed into the canonical block at
@@ -370,6 +334,64 @@ func (s *Scanner) reconcileBlockAlerts(b *Block) error {
 		}
 	}
 	return nil
+}
+
+// reconcileRecent rechecks alerts at recent heights that were written after the
+// scanner processed the block (the usual realtime race) or that were not yet
+// verified against the canonical chain.
+func (s *Scanner) reconcileRecent(ctx context.Context, head *Block) error {
+	from := s.cursor - maxRecent + 1
+	if from < 0 {
+		from = 0
+	}
+	records := s.store.NotifiedInRange(from, s.cursor)
+	need := map[int64]struct{}{}
+	for _, rec := range records {
+		if rec.Corrected {
+			continue
+		}
+		if hash, ok := s.reconciled[rec.BlockNum]; ok && hash == rec.BlockHash {
+			continue
+		}
+		need[rec.BlockNum] = struct{}{}
+	}
+	if len(need) == 0 {
+		return nil
+	}
+	nums := make([]int64, 0, len(need))
+	for num := range need {
+		nums = append(nums, num)
+	}
+	sort.Slice(nums, func(i, j int) bool { return nums[i] > nums[j] })
+	if len(nums) > 6 {
+		nums = nums[:6]
+	}
+	for _, num := range nums {
+		var b *Block
+		if head != nil && num == head.Number() {
+			b = head
+		} else {
+			var err error
+			b, err = s.src.BlockByNum(ctx, num)
+			if err != nil {
+				continue
+			}
+		}
+		if err := s.reconcileBlockAlerts(b); err != nil {
+			return err
+		}
+		s.reconciled[num] = b.BlockID
+	}
+	return nil
+}
+
+func (s *Scanner) pruneReconciled() {
+	min := s.cursor - maxRecent
+	for num := range s.reconciled {
+		if num < min {
+			delete(s.reconciled, num)
+		}
+	}
 }
 
 func (s *Scanner) handleReorg(ctx context.Context, head int64) error {
@@ -422,6 +444,7 @@ func (s *Scanner) handleReorg(ctx context.Context, head int64) error {
 		}
 	}
 	s.recent = trimmed
+	s.reconciled = map[int64]string{}
 	s.recheck = &recheckState{
 		from:   ancestorNum,
 		until:  until,
@@ -452,14 +475,21 @@ func (s *Scanner) finishRecheck() {
 		if rec.Corrected {
 			continue
 		}
+		if rec.Kind == KindReceiptGap {
+			continue
+		}
 		if _, seen := rc.seen[rec.Key]; seen {
 			continue
 		}
 		// The transaction may have been re-included by the replacement fork in a
 		// different block; that is re-packaging, not a rollback, and the scanner
-		// will alert on the new block separately.
-		if _, seen := rc.seenTx[rec.TxID]; seen {
-			continue
+		// will alert on the new block separately. USDT is matched by its exact
+		// log key instead: the same transaction can execute differently after a
+		// reorg, and suppressing the correction by txid could hide that.
+		if rec.Kind != KindUSDTTransfer {
+			if _, seen := rc.seenTx[rec.TxID]; seen {
+				continue
+			}
 		}
 		queued, err := s.store.EnqueueCorrection(rec.Key, formatCorrection(rec), formatCorrectionPhone(rec))
 		if err != nil {
@@ -496,8 +526,9 @@ func (s *Scanner) logStatus(head int64) {
 	}
 	s.lastStatus = time.Now()
 	pending, _ := s.store.Stats()
-	s.log.Printf("status: head=%d cursor=%d lag=%d watchlist=%d version=%s outbox=%d",
-		head, s.cursor, head-s.cursor, s.wl.Len(), s.wl.Version(), pending)
+	receipts, _ := s.store.ReceiptStats()
+	s.log.Printf("status: head=%d cursor=%d lag=%d watchlist=%d version=%s outbox=%d receipt_backlog=%d",
+		head, s.cursor, head-s.cursor, s.wl.Len(), s.wl.Version(), pending, receipts)
 }
 
 func sleepContext(ctx context.Context, d time.Duration) {
@@ -507,4 +538,46 @@ func sleepContext(ctx context.Context, d time.Duration) {
 	case <-ctx.Done():
 	case <-t.C:
 	}
+}
+
+// transactionOwner returns the owner address of the first contract that has
+// one. It is the transaction initiator, which may differ from the account whose
+// funds moved.
+func transactionOwner(tx Transaction) (string, bool) {
+	for _, c := range tx.RawData.Contract {
+		var value ownerOnlyValue
+		if err := json.Unmarshal(c.Parameter.Value, &value); err != nil {
+			continue
+		}
+		if value.OwnerAddress == "" {
+			continue
+		}
+		owner, err := HexAddressToBase58(value.OwnerAddress)
+		if err != nil {
+			continue
+		}
+		return owner, true
+	}
+	return "", false
+}
+
+const usdtTransferTopic = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+
+func trimHexPrefix(s string) string {
+	return strings.TrimPrefix(strings.TrimPrefix(s, "0x"), "0X")
+}
+
+func parseHexAmount(raw string) (int64, error) {
+	s := trimHexPrefix(strings.TrimSpace(raw))
+	if s == "" {
+		return 0, fmt.Errorf("empty amount")
+	}
+	value, err := strconv.ParseUint(s, 16, 64)
+	if err != nil {
+		return 0, err
+	}
+	if value > uint64(1<<63-1) {
+		return 0, fmt.Errorf("amount overflows int64")
+	}
+	return int64(value), nil
 }

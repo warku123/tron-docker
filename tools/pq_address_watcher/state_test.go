@@ -171,3 +171,54 @@ func TestStoreRejectsWhenOutboxIsFull(t *testing.T) {
 		t.Fatal("rejected alert must not be recorded")
 	}
 }
+
+func TestStoreOrdersEventNotifications(t *testing.T) {
+	s := testStore(t)
+	a := Activity{Key: "tx:0:hash", TxID: "tx", BlockNum: 1, BlockHash: "hash", Kind: KindTRXTransfer}
+	if _, err := s.EnqueueAlert(a, "alert", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnqueueCorrection(a.Key, "correction", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Only the original alert is eligible; the correction must wait even when
+	// the alert keeps failing.
+	due := s.Due(time.Now().Unix(), 10)
+	if len(due) != 1 || due[0].Kind != "alert" {
+		t.Fatalf("due = %+v, want only the alert", due)
+	}
+	s.Complete(due[0].ID, io.ErrUnexpectedEOF)
+	if due = s.Due(time.Now().Add(time.Second).Unix(), 10); len(due) != 0 {
+		t.Fatalf("correction overtook an alert in backoff: %+v", due)
+	}
+	due = s.Due(time.Now().Add(time.Hour).Unix(), 10)
+	if len(due) != 1 || due[0].Kind != "alert" {
+		t.Fatalf("due = %+v, want the alert's retry", due)
+	}
+	s.Complete(due[0].ID, nil)
+	due = s.Due(time.Now().Add(time.Hour).Unix(), 10)
+	if len(due) != 1 || due[0].Kind != "correction" {
+		t.Fatalf("due = %+v, want the correction after delivery", due)
+	}
+}
+
+func TestStoreReceiptTasksPersistAcrossReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	logger := log.New(io.Discard, "", 0)
+	s, err := OpenStore(path, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.EnqueueReceiptTask(42, "hash42"); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenStore(path, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks := reopened.DueReceiptTasks(time.Now().Unix(), 10)
+	if len(tasks) != 1 || tasks[0].BlockNum != 42 || tasks[0].BlockHash != "hash42" {
+		t.Fatalf("receipt task not restored: %+v", tasks)
+	}
+}

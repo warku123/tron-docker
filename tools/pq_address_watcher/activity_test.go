@@ -342,3 +342,39 @@ func contains(s, sub string) bool {
 	}
 	return false
 }
+
+func TestBlockActivitiesReportsAttachedTRX(t *testing.T) {
+	callValue, _ := json.Marshal(map[string]any{
+		"owner_address":    testHexA,
+		"contract_address": testHexB,
+		"call_value":       3_000_000,
+	})
+	createValue, _ := json.Marshal(map[string]any{
+		"owner_address": testHexA,
+		"new_contract":  map[string]any{"call_value": 4_000_000},
+	})
+	tx1 := Transaction{TxID: "tx-call-value"}
+	tx1.Ret = []Ret{{ContractRet: "SUCCESS"}}
+	tx1.RawData.Contract = []Contract{{
+		Type:      "TriggerSmartContract",
+		Parameter: Parameter{Value: callValue},
+	}}
+	tx2 := Transaction{TxID: "tx-create"}
+	tx2.Ret = []Ret{{ContractRet: "SUCCESS"}}
+	tx2.RawData.Contract = []Contract{{
+		Type:      "CreateSmartContract",
+		Parameter: Parameter{Value: createValue},
+	}}
+	b := makeBlock(110, "A", "A", tx1, tx2)
+
+	acts := blockActivities(b, testWatchlist(t))
+	if len(acts) != 2 {
+		t.Fatalf("activities = %+v, want attached call value and deployment value", acts)
+	}
+	if acts[0].AmountSun != 3_000_000 || acts[0].To != testAddrB || !strings.Contains(acts[0].Note, "合约调用") {
+		t.Fatalf("unexpected call-value activity: %+v", acts[0])
+	}
+	if acts[1].AmountSun != 4_000_000 || !strings.Contains(acts[1].Note, "合约部署") {
+		t.Fatalf("unexpected deployment activity: %+v", acts[1])
+	}
+}

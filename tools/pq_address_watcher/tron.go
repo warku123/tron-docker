@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -16,10 +17,6 @@ import (
 
 // ErrBlockNotFound means the node does not have the requested block yet.
 var ErrBlockNotFound = errors.New("block not found")
-
-// ErrTransactionInfoNotFound means the node has no transaction info for the
-// requested id yet. USDT log decoding needs it, so the block must be retried.
-var ErrTransactionInfoNotFound = errors.New("transaction info not found")
 
 // ErrAccountNotFound means the node returned no account for the address.
 var ErrAccountNotFound = errors.New("account not found")
@@ -123,12 +120,50 @@ type Log struct {
 }
 
 // TransactionInfo is the subset of wallet/gettransactioninfobyid that the
-// watcher needs to decode TRC20 Transfer events.
+// watcher needs to decode TRC20 Transfer events and internal TRX transfers.
 type TransactionInfo struct {
-	ID             string `json:"id"`
-	BlockNumber    int64  `json:"blockNumber"`
-	BlockTimeStamp int64  `json:"blockTimeStamp"`
-	Log            []Log  `json:"log"`
+	ID                   string                `json:"id"`
+	BlockNumber          int64                 `json:"blockNumber"`
+	BlockTimeStamp       int64                 `json:"blockTimeStamp"`
+	Log                  []Log                 `json:"log"`
+	InternalTransactions []InternalTransaction `json:"internal_transactions"`
+}
+
+// InternalTransaction is one value transfer made while a contract executed.
+// rejected entries were rolled back and must not be reported as transfers.
+type InternalTransaction struct {
+	CallerAddress     string          `json:"caller_address"`
+	TransferToAddress string          `json:"transferTo_address"`
+	CallValueInfo     []CallValueInfo `json:"callValueInfo"`
+	Rejected          bool            `json:"rejected"`
+}
+
+type CallValueInfo struct {
+	CallValue jsonInt64 `json:"callValue"`
+	TokenID   string    `json:"tokenId"`
+}
+
+// jsonInt64 accepts both JSON numbers and quoted numbers. java-tron has
+// serialized int64 fields both ways over time.
+type jsonInt64 int64
+
+func (v *jsonInt64) UnmarshalJSON(raw []byte) error {
+	s := strings.TrimSpace(string(raw))
+	if s == "null" || s == "" {
+		*v = 0
+		return nil
+	}
+	s = strings.Trim(s, `"`)
+	if s == "" {
+		*v = 0
+		return nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid int64 %q", s)
+	}
+	*v = jsonInt64(n)
+	return nil
 }
 
 // TRONClient is a minimal FullNode HTTP client.
@@ -201,28 +236,21 @@ func (c *TRONClient) BlockByNum(ctx context.Context, num int64) (*Block, error) 
 	return &block, nil
 }
 
-func (c *TRONClient) TransactionInfo(ctx context.Context, txID string) (*TransactionInfo, error) {
-	var info TransactionInfo
-	req := struct {
-		Value string `json:"value"`
-	}{Value: txID}
-	if err := c.post(ctx, "/wallet/gettransactioninfobyid", req, &info); err != nil {
+// Account returns the account name. A missing account is reported as
+// ErrAccountNotFound. The request uses visible=false with a hex address so
+// account_name is always returned as a hex byte string and Name decodes it
+// deterministically. With visible=true a name such as "4142" comes back as
+// plain text and could be mistaken for hex.
+func (c *TRONClient) Account(ctx context.Context, addr string) (*AccountInfo, error) {
+	hexAddr, err := Base58ToHexAddress(addr)
+	if err != nil {
 		return nil, err
 	}
-	if info.ID == "" {
-		return nil, ErrTransactionInfoNotFound
-	}
-	return &info, nil
-}
-
-// Account returns the account name. A missing account is reported as
-// ErrAccountNotFound.
-func (c *TRONClient) Account(ctx context.Context, addr string) (*AccountInfo, error) {
 	var info AccountInfo
 	req := struct {
 		Address string `json:"address"`
 		Visible bool   `json:"visible"`
-	}{Address: addr, Visible: true}
+	}{Address: hexAddr, Visible: false}
 	if err := c.post(ctx, "/wallet/getaccount", req, &info); err != nil {
 		return nil, err
 	}
@@ -230,6 +258,21 @@ func (c *TRONClient) Account(ctx context.Context, addr string) (*AccountInfo, er
 		return nil, ErrAccountNotFound
 	}
 	return &info, nil
+}
+
+// TransactionInfoByBlockNum returns every receipt the node keeps for a block.
+// It is one request per block, which is what makes scanning all contract calls
+// affordable. Missing receipts are not an error here: the caller compares the
+// result with the block's transaction list and queues a retry.
+func (c *TRONClient) TransactionInfoByBlockNum(ctx context.Context, num int64) ([]TransactionInfo, error) {
+	var infos []TransactionInfo
+	req := struct {
+		Num int64 `json:"num"`
+	}{Num: num}
+	if err := c.post(ctx, "/wallet/gettransactioninfobyblocknum", req, &infos); err != nil {
+		return nil, err
+	}
+	return infos, nil
 }
 
 func truncate(s string, n int) string {

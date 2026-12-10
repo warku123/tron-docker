@@ -14,10 +14,11 @@ import (
 )
 
 const (
-	stateVersion = 2
-	maxNotified  = 2000
-	maxOutbox    = 10000
-	maxRecent    = 128
+	stateVersion    = 2
+	maxNotified     = 2000
+	maxOutbox       = 10000
+	maxRecent       = 128
+	maxReceiptTasks = 5000
 )
 
 // ErrOutboxFull is returned when the notification queue reached its safety
@@ -45,11 +46,23 @@ type NotifiedRecord struct {
 type Pending struct {
 	ID          string `json:"id"`
 	Key         string `json:"key"`
+	EventKey    string `json:"event_key,omitempty"`
 	Kind        string `json:"kind"`
 	Text        string `json:"text"`
 	PhoneText   string `json:"phone_text,omitempty"`
 	CreatedAt   int64  `json:"created_at"`
 	Attempts    int    `json:"attempts"`
+	NextAttempt int64  `json:"next_attempt"`
+}
+
+// ReceiptTask is a block whose contract receipts could not be read yet. It is
+// persisted so a restart or a long node outage cannot drop the USDT and
+// internal-TRX coverage for that block.
+type ReceiptTask struct {
+	BlockNum    int64  `json:"block_num"`
+	BlockHash   string `json:"block_hash"`
+	Attempts    int    `json:"attempts"`
+	FirstSeen   int64  `json:"first_seen"`
 	NextAttempt int64  `json:"next_attempt"`
 }
 
@@ -63,6 +76,7 @@ type State struct {
 	RecentBlocks     []BlockRef       `json:"recent_blocks"`
 	Notified         []NotifiedRecord `json:"notified"`
 	Outbox           []Pending        `json:"outbox"`
+	ReceiptTasks     []ReceiptTask    `json:"receipt_tasks"`
 	LastScanAt       int64            `json:"last_scan_at"`
 	HeadBlockNum     int64            `json:"head_block_num"`
 	WatchlistVersion string           `json:"watchlist_version"`
@@ -71,14 +85,15 @@ type State struct {
 }
 
 type progressState struct {
-	Version          int        `json:"version"`
-	LastBlockNum     int64      `json:"last_block_num"`
-	LastBlockHash    string     `json:"last_block_hash"`
-	RecentBlocks     []BlockRef `json:"recent_blocks"`
-	LastScanAt       int64      `json:"last_scan_at"`
-	HeadBlockNum     int64      `json:"head_block_num"`
-	WatchlistVersion string     `json:"watchlist_version"`
-	WatchlistCount   int        `json:"watchlist_count"`
+	Version          int           `json:"version"`
+	LastBlockNum     int64         `json:"last_block_num"`
+	LastBlockHash    string        `json:"last_block_hash"`
+	RecentBlocks     []BlockRef    `json:"recent_blocks"`
+	ReceiptTasks     []ReceiptTask `json:"receipt_tasks,omitempty"`
+	LastScanAt       int64         `json:"last_scan_at"`
+	HeadBlockNum     int64         `json:"head_block_num"`
+	WatchlistVersion string        `json:"watchlist_version"`
+	WatchlistCount   int           `json:"watchlist_count"`
 }
 
 type alertState struct {
@@ -123,6 +138,7 @@ func OpenStore(path string, logger *log.Logger) (*Store, error) {
 		s.st.LastBlockNum = p.LastBlockNum
 		s.st.LastBlockHash = p.LastBlockHash
 		s.st.RecentBlocks = p.RecentBlocks
+		s.st.ReceiptTasks = p.ReceiptTasks
 		s.st.LastScanAt = p.LastScanAt
 		s.st.HeadBlockNum = p.HeadBlockNum
 		s.st.WatchlistVersion = p.WatchlistVersion
@@ -132,6 +148,13 @@ func OpenStore(path string, logger *log.Logger) (*Store, error) {
 	}
 	if s.st.Version == 0 {
 		s.st.Version = stateVersion
+	}
+	// State written before event ordering existed has no event key. The entry's
+	// own key is still the correct ordering group.
+	for i := range s.st.Outbox {
+		if s.st.Outbox[i].EventKey == "" {
+			s.st.Outbox[i].EventKey = s.st.Outbox[i].Key
+		}
 	}
 	s.rebuildKnownLocked()
 	return s, nil
@@ -154,6 +177,7 @@ func (s *Store) Snapshot() State {
 	out.RecentBlocks = append([]BlockRef(nil), s.st.RecentBlocks...)
 	out.Notified = append([]NotifiedRecord(nil), s.st.Notified...)
 	out.Outbox = append([]Pending(nil), s.st.Outbox...)
+	out.ReceiptTasks = append([]ReceiptTask(nil), s.st.ReceiptTasks...)
 	return out
 }
 
@@ -221,6 +245,7 @@ func (s *Store) EnqueueAlert(a Activity, text, phoneText string) (bool, error) {
 	s.st.Outbox = append(s.st.Outbox, Pending{
 		ID:          newID(),
 		Key:         a.Key,
+		EventKey:    a.Key,
 		Kind:        "alert",
 		Text:        text,
 		PhoneText:   phoneText,
@@ -266,6 +291,7 @@ func (s *Store) EnqueueCorrection(key, text, phoneText string) (bool, error) {
 	s.st.Outbox = append(s.st.Outbox, Pending{
 		ID:          newID(),
 		Key:         key + ":correction",
+		EventKey:    key,
 		Kind:        "correction",
 		Text:        text,
 		PhoneText:   phoneText,
@@ -315,16 +341,31 @@ func (s *Store) MaxNotifiedBlock() int64 {
 	return max
 }
 
+// Due returns notifications ready for delivery. Only the oldest pending
+// notification of each event is eligible: a correction or verification must
+// never overtake the alert it refers to, even when that alert is in backoff.
 func (s *Store) Due(now int64, limit int) []Pending {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]Pending, 0, limit)
+	blocked := make(map[string]struct{}, limit)
 	for _, p := range s.st.Outbox {
-		if p.NextAttempt <= now {
-			out = append(out, p)
-			if len(out) >= limit {
-				break
-			}
+		event := p.EventKey
+		if event == "" {
+			event = p.Key
+		}
+		if _, ok := blocked[event]; ok {
+			continue
+		}
+		// The first remaining entry of this event is the head even when it is
+		// not due yet; later entries must wait for it.
+		blocked[event] = struct{}{}
+		if p.NextAttempt > now {
+			continue
+		}
+		out = append(out, p)
+		if len(out) >= limit {
+			break
 		}
 	}
 	return out
@@ -364,6 +405,93 @@ func (s *Store) Stats() (pending int, oldest int64) {
 	return pending, oldest
 }
 
+// EnqueueReceiptTask records a block whose receipts still need to be read. It
+// is idempotent per block hash. When the backlog is at its ceiling the oldest
+// task is dropped and returned, so the caller can report a visible coverage
+// gap instead of silently losing the block.
+func (s *Store) EnqueueReceiptTask(num int64, hash string) (ReceiptTask, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.st.ReceiptTasks {
+		if s.st.ReceiptTasks[i].BlockNum == num && s.st.ReceiptTasks[i].BlockHash == hash {
+			return ReceiptTask{}, false, nil
+		}
+	}
+	var dropped ReceiptTask
+	var didDrop bool
+	if len(s.st.ReceiptTasks) >= maxReceiptTasks {
+		dropped = s.st.ReceiptTasks[0]
+		didDrop = true
+		s.st.ReceiptTasks = append([]ReceiptTask(nil), s.st.ReceiptTasks[1:]...)
+	}
+	now := time.Now().Unix()
+	s.st.ReceiptTasks = append(s.st.ReceiptTasks, ReceiptTask{
+		BlockNum:    num,
+		BlockHash:   hash,
+		FirstSeen:   now,
+		NextAttempt: now,
+	})
+	if err := s.saveProgressLocked(); err != nil {
+		if len(s.st.ReceiptTasks) > 0 {
+			s.st.ReceiptTasks = s.st.ReceiptTasks[:len(s.st.ReceiptTasks)-1]
+		}
+		if didDrop {
+			s.st.ReceiptTasks = append([]ReceiptTask{dropped}, s.st.ReceiptTasks...)
+		}
+		return ReceiptTask{}, false, err
+	}
+	return dropped, didDrop, nil
+}
+
+func (s *Store) DueReceiptTasks(now int64, limit int) []ReceiptTask {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]ReceiptTask, 0, limit)
+	for _, t := range s.st.ReceiptTasks {
+		if t.NextAttempt <= now {
+			out = append(out, t)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out
+}
+
+// CompleteReceiptTask removes a successfully read block or schedules a retry.
+func (s *Store) CompleteReceiptTask(num int64, hash string, failed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, t := range s.st.ReceiptTasks {
+		if t.BlockNum != num || t.BlockHash != hash {
+			continue
+		}
+		if !failed {
+			s.st.ReceiptTasks = append(s.st.ReceiptTasks[:i], s.st.ReceiptTasks[i+1:]...)
+		} else {
+			t.Attempts++
+			t.NextAttempt = time.Now().Unix() + int64(backoffFor(t.Attempts).Seconds())
+			s.st.ReceiptTasks[i] = t
+		}
+		if err := s.saveProgressLocked(); err != nil {
+			s.log.Printf("save receipt task state: %v", err)
+		}
+		return
+	}
+}
+
+func (s *Store) ReceiptStats() (pending int, oldest int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pending = len(s.st.ReceiptTasks)
+	for _, t := range s.st.ReceiptTasks {
+		if oldest == 0 || t.FirstSeen < oldest {
+			oldest = t.FirstSeen
+		}
+	}
+	return pending, oldest
+}
+
 func (s *Store) saveAlertsLocked() error {
 	s.st.Version = stateVersion
 	s.st.UpdatedAt = time.Now().Unix()
@@ -385,6 +513,7 @@ func (s *Store) saveProgressLocked() error {
 		LastBlockNum:     s.st.LastBlockNum,
 		LastBlockHash:    s.st.LastBlockHash,
 		RecentBlocks:     s.st.RecentBlocks,
+		ReceiptTasks:     s.st.ReceiptTasks,
 		LastScanAt:       s.st.LastScanAt,
 		HeadBlockNum:     s.st.HeadBlockNum,
 		WatchlistVersion: s.st.WatchlistVersion,

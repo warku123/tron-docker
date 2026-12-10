@@ -12,6 +12,7 @@ const (
 	KindTRXTransfer      = "trx_transfer"
 	KindUSDTTransfer     = "usdt_transfer"
 	KindPermissionUpdate = "permission_update"
+	KindReceiptGap       = "receipt_gap"
 )
 
 // Activity is one matched transaction or contract log belonging to a watched
@@ -23,13 +24,15 @@ type Activity struct {
 	BlockNum      int64
 	BlockHash     string
 	BlockTimeMS   int64
-	Owner         string
+	Owner         string // account whose funds moved, or whose permission changed
+	Initiator     string // transaction owner when it differs from Owner
 	To            string
 	ContractType  string
 	Kind          string
 	AmountSun     int64 // TRX amount in SUN
 	AmountUSDT    int64 // USDT amount in six-decimal raw units
 	Result        string
+	Note          string
 	Source        string
 }
 
@@ -41,6 +44,16 @@ type transferValue struct {
 	OwnerAddress string `json:"owner_address"`
 	ToAddress    string `json:"to_address"`
 	Amount       int64  `json:"amount"`
+}
+
+type callValue struct {
+	OwnerAddress    string `json:"owner_address"`
+	ContractAddress string `json:"contract_address"`
+	CallValue       int64  `json:"call_value"`
+	Data            string `json:"data"`
+	NewContract     struct {
+		CallValue int64 `json:"call_value"`
+	} `json:"new_contract"`
 }
 
 type ownerOnlyValue struct {
@@ -97,9 +110,37 @@ func activityFromContract(tx Transaction, c Contract, ci int, b *Block) (Activit
 		if err := json.Unmarshal(c.Parameter.Value, &v); err != nil {
 			return Activity{}, false
 		}
+		if v.Amount <= 0 {
+			return Activity{}, false
+		}
 		a.Kind = KindTRXTransfer
 		a.AmountSun = v.Amount
 		a.To = toBase58(v.ToAddress)
+	case "TriggerSmartContract":
+		// TRX attached to a contract call is an outgoing transfer from the
+		// caller. It is separate from any internal transfer in the receipt.
+		var v callValue
+		if err := json.Unmarshal(c.Parameter.Value, &v); err != nil {
+			return Activity{}, false
+		}
+		if v.CallValue <= 0 {
+			return Activity{}, false
+		}
+		a.Kind = KindTRXTransfer
+		a.AmountSun = v.CallValue
+		a.To = toBase58(v.ContractAddress)
+		a.Note = "随合约调用附带"
+	case "CreateSmartContract":
+		var v callValue
+		if err := json.Unmarshal(c.Parameter.Value, &v); err != nil {
+			return Activity{}, false
+		}
+		if v.NewContract.CallValue <= 0 {
+			return Activity{}, false
+		}
+		a.Kind = KindTRXTransfer
+		a.AmountSun = v.NewContract.CallValue
+		a.Note = "合约部署附带"
 	case "AccountPermissionUpdateContract":
 		a.Kind = KindPermissionUpdate
 	default:
@@ -145,19 +186,6 @@ func activityAmountText(a Activity) string {
 	}
 }
 
-func kindLabel(a Activity) string {
-	switch a.Kind {
-	case KindTRXTransfer:
-		return "TRX transfer"
-	case KindUSDTTransfer:
-		return "USDT transfer"
-	case KindPermissionUpdate:
-		return "account permission update"
-	default:
-		return "account activity"
-	}
-}
-
 func formatAlert(a Activity, snap accountSnapshot) string {
 	var b strings.Builder
 	switch a.Kind {
@@ -174,11 +202,20 @@ func formatAlert(a Activity, snap accountSnapshot) string {
 		name = "未查询"
 	}
 	fmt.Fprintf(&b, "> 账户名: %s\n", name)
+	if a.Initiator != "" && a.Initiator != a.Owner {
+		fmt.Fprintf(&b, "> 交易发起方: `%s`\n", a.Initiator)
+	}
 	switch a.Kind {
 	case KindTRXTransfer:
 		fmt.Fprintf(&b, "> 转出金额: %s TRX\n", formatTRX(a.AmountSun))
 	case KindUSDTTransfer:
 		fmt.Fprintf(&b, "> 转出金额: %s USDT\n", formatUSDT(a.AmountUSDT))
+	}
+	if a.Note != "" {
+		fmt.Fprintf(&b, "> 说明: %s\n", a.Note)
+	}
+	if a.Kind == KindUSDTTransfer && a.Initiator != "" && a.Initiator != a.Owner {
+		b.WriteString("> 说明: 该笔转出由交易发起方通过历史授权代扣完成，并非账户持有人直接发起。\n")
 	}
 	if a.To != "" {
 		fmt.Fprintf(&b, "> 对方地址: `%s`\n", a.To)
@@ -228,6 +265,48 @@ func formatCorrection(rec NotifiedRecord) string {
 func formatCorrectionPhone(rec NotifiedRecord) string {
 	return fmt.Sprintf("PQ 告警更正：交易 %s（原区块 %d）已被分叉回滚。",
 		rec.TxID, rec.BlockNum)
+}
+
+// formatReceiptGap explains that a block's contract receipts could not be read.
+// It is deliberately about coverage, not about a claimed transfer: without the
+// receipt the watcher cannot know whether watched funds moved.
+func formatReceiptGap(num int64, hash string, txids []string, inferred []string, reason string) string {
+	var b strings.Builder
+	b.WriteString(":warning: *PQ 监控覆盖缺口：合约回执暂不可用*\n")
+	fmt.Fprintf(&b, "> 区块: %s\n", addThousands(strconv.FormatInt(num, 10)))
+	if len(txids) > 0 {
+		shown := txids
+		if len(shown) > 10 {
+			shown = shown[:10]
+		}
+		fmt.Fprintf(&b, "> 名单地址发起的合约交易: %s\n", strings.Join(shown, ", "))
+		if len(txids) > len(shown) {
+			fmt.Fprintf(&b, "> （另有 %d 笔未列出）\n", len(txids)-len(shown))
+		}
+	}
+	if len(inferred) > 0 {
+		shown := inferred
+		if len(shown) > 5 {
+			shown = shown[:5]
+		}
+		b.WriteString("> 按交易参数推断的 USDT 转出（尚未由回执确认）:\n")
+		for _, line := range shown {
+			fmt.Fprintf(&b, "> - %s\n", line)
+		}
+		if len(inferred) > len(shown) {
+			fmt.Fprintf(&b, "> （另有 %d 笔未列出）\n", len(inferred)-len(shown))
+		}
+	}
+	if reason != "" {
+		fmt.Fprintf(&b, "> 原因: %s\n", reason)
+	}
+	b.WriteString("> 说明: 该块包含合约调用，但暂时读不到执行回执，无法核实名单地址的 USDT 转出（包括第三方授权代扣）和内部 TRX 转账。" +
+		"若该块仍在持久补查队列中，读到回执后会补发告警；若持续缺失，请检查节点是否保存交易回执（transHistory.switch）。\n")
+	return b.String()
+}
+
+func formatReceiptGapPhone(num int64) string {
+	return fmt.Sprintf("PQ 覆盖告警：区块 %d 的合约回执暂不可用，可能有未核实的名单账户转出，正在补查。", num)
 }
 
 func formatTRX(sun int64) string {
