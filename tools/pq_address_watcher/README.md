@@ -217,6 +217,19 @@ docker volume inspect pq_address_watcher_watcher-data
 docker compose exec pq-address-watcher ls -l /app/data
 ```
 
+If an earlier deployment used the bind-mounted `./data` and `./logs`, migrate
+them before the first start with the named volumes. Otherwise the new volume is
+empty and the watcher resumes from the chain head without its dedupe index or
+queued notifications:
+
+```shell
+docker compose run --rm --entrypoint sh pq-address-watcher \
+  -c 'cp -a /app/conf/data/. /app/data/'
+```
+
+The command runs as the container's `watcher` user, so the copied state remains
+writable by the service.
+
 Native run (Go 1.25+):
 
 ```shell
