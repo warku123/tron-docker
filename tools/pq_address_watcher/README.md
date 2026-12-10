@@ -218,6 +218,18 @@ alert formatting, dedupe, webhook retry and URL redaction, outbox persistence
 and rollback, gap backfill, same-height forks, realtime-only forks and
 permission updates.
 
+### Live webhook test
+
+This test is skipped unless explicitly enabled, because it sends a real message
+to the channel configured in `config.json`:
+
+```shell
+PQW_LIVE_WEBHOOK=1 go test -run TestSendTestMessageToWebhook -v
+```
+
+It reads `config.json` and `watchlist.csv` from the tool directory and sends the
+same `仅测试` message as `-ping-webhook`.
+
 ## Limitations
 
 - **USDT only.** The watcher decodes `Transfer` logs from the configured USDT
