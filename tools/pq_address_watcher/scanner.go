@@ -42,6 +42,8 @@ type Scanner struct {
 	reconciled      map[int64]string
 	initialized     bool
 	lastStatus      time.Time
+	lastSuccess     time.Time
+	seedAfter       map[string]time.Time
 	lastPersist     time.Time
 	persistInterval time.Duration
 }
@@ -56,17 +58,20 @@ func NewScanner(cfg *Config, src BlockSource, receipts ReceiptSource, wl *Watchl
 		pipe:            pipe,
 		log:             logger,
 		reconciled:      map[int64]string{},
-		persistInterval: 30 * time.Second,
+		seedAfter:       map[string]time.Time{},
+		persistInterval: 5 * time.Second,
 	}
 }
 
 func (s *Scanner) Run(ctx context.Context) {
+	s.lastSuccess = time.Now()
 	for ctx.Err() == nil {
 		caughtUp, err := s.Step(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		s.monitor(time.Now(), err)
 		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
 			s.log.Printf("scan error: %v", err)
 			sleepContext(ctx, 2*time.Second)
 			continue
@@ -99,10 +104,11 @@ func (s *Scanner) Step(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
+	s.store.observeHead(head)
 	if s.cursor > head.Number() {
-		// The node is behind the local cursor (for example after a snapshot
-		// restore). Rewind to a common ancestor and wait for the chain.
-		return false, s.handleReorg(ctx, head.Number())
+		// A recovering node can serve an old tip. Wait for evidence of a
+		// different hash at or above our cursor before rewinding.
+		return false, fmt.Errorf("node head %d behind local cursor %d", head.Number(), s.cursor)
 	}
 	if s.cursor == head.Number() {
 		// The local tip can be replaced by a fork at the same height. Comparing
@@ -112,7 +118,7 @@ func (s *Scanner) Step(ctx context.Context) (bool, error) {
 		}
 		// A realtime alert can be written after this height was scanned. Keep
 		// checking recent alerts against the canonical chain, not only once.
-		if err := s.reconcileRecent(ctx, head); err != nil {
+		if err := s.reconcileRecent(ctx); err != nil {
 			return false, err
 		}
 		if s.recheck != nil && s.cursor >= s.recheck.until {
@@ -122,6 +128,7 @@ func (s *Scanner) Step(ctx context.Context) (bool, error) {
 			return false, err
 		}
 		s.logStatus(head.Number())
+		s.seedPermission(ctx, head)
 		return true, nil
 	}
 
@@ -141,7 +148,7 @@ func (s *Scanner) Step(ctx context.Context) (bool, error) {
 
 	s.cursor = block.Number()
 	s.lastHash = block.BlockID
-	s.recent = append(s.recent, BlockRef{Num: s.cursor, Hash: s.lastHash})
+	s.recent = append(s.recent, BlockRef{Num: s.cursor, Hash: s.lastHash, TimeMS: block.TimestampMS()})
 	if len(s.recent) > maxRecent {
 		s.recent = s.recent[len(s.recent)-maxRecent:]
 	}
@@ -208,6 +215,8 @@ func (s *Scanner) init(ctx context.Context) error {
 	return nil
 }
 
+type activityRef struct{ txID, owner string }
+
 func (s *Scanner) processBlock(ctx context.Context, b *Block) error {
 	// Reconcile realtime alerts for this height before adding new ones. A
 	// realtime alert can name a block that the scanner never saw because the
@@ -218,19 +227,65 @@ func (s *Scanner) processBlock(ctx context.Context, b *Block) error {
 
 	// Block-body activity is persisted before receipts are touched. A missing
 	// receipt must never delay or drop a TRX or permission alert.
-	activities := blockActivities(b, s.wl)
+	activities := append(blockActivities(b, s.wl), requestedUSDT(b, s.wl, s.cfg.USDTContract, true)...)
+	var reported map[activityRef]bool
+	for _, e := range s.wl.Entries() {
+		if e.Dormant {
+			reported = make(map[activityRef]bool)
+			break
+		}
+	}
+	changes := map[string]*permissionSet{}
 	for _, a := range activities {
-		s.markRecheckSeen(a)
-		if err := s.pipe.Handle(a); err != nil {
+		if a.Kind == KindPermissionUpdate {
+			s.describePermission(&a, changes)
+		}
+		if err := s.report(a, reported); err != nil {
 			return err
 		}
 	}
 
-	if err := s.scanReceipts(ctx, b); err != nil {
+	if err := s.scanReceipts(ctx, b, reported); err != nil {
 		return err
+	}
+	// Prefer the specific notice for the same owner and transaction. A
+	// third-party debit never counts as activity by the debited address.
+	if reported != nil {
+		for _, tx := range b.Transactions {
+			owner, ok := transactionOwner(tx)
+			if !ok || reported[activityRef{tx.TxID, owner}] {
+				continue
+			}
+			entry, ok := s.wl.Lookup(owner)
+			if !ok || !entry.Dormant {
+				continue
+			}
+			a := Activity{
+				Key: activityKey(tx.TxID, 0, b.BlockID), TxID: tx.TxID, BlockNum: b.Number(),
+				BlockHash: b.BlockID, BlockTimeMS: b.TimestampMS(), Owner: owner, Kind: KindActive,
+				ContractType: ContractTypeName(tx.RawData.Contract[0]), Result: tx.Result(), Source: "scan",
+			}
+			s.markRecheckSeen(a)
+			if err := s.pipe.Handle(a); err != nil {
+				return err
+			}
+		}
+	}
+	if len(changes) > 0 {
+		s.store.stagePermissions(b, changes)
 	}
 	s.reconciled[b.Number()] = b.BlockID
 	return nil
+}
+
+func (s *Scanner) report(a Activity, reported map[activityRef]bool) error {
+	s.markRecheckSeen(a)
+	if reported != nil {
+		if entry, ok := s.wl.Lookup(a.Owner); ok && shouldNotify(a, entry) {
+			reported[activityRef{a.TxID, a.Owner}] = true
+		}
+	}
+	return s.pipe.Handle(a)
 }
 
 func (s *Scanner) markRecheckSeen(a Activity) {
@@ -245,7 +300,7 @@ func (s *Scanner) markRecheckSeen(a Activity) {
 // transfers by the log's actual sender, so a third-party authorized debit is
 // reported too. A node or storage failure only queues the block for retry; the
 // cursor still advances and later blocks keep flowing.
-func (s *Scanner) scanReceipts(ctx context.Context, b *Block) error {
+func (s *Scanner) scanReceipts(ctx context.Context, b *Block, reported map[activityRef]bool) error {
 	if !blockHasContractCalls(b) {
 		return nil
 	}
@@ -288,8 +343,7 @@ func (s *Scanner) scanReceipts(ctx context.Context, b *Block) error {
 		return nil
 	}
 	for _, a := range activities {
-		s.markRecheckSeen(a)
-		if err := s.pipe.Handle(a); err != nil {
+		if err := s.report(a, reported); err != nil {
 			return err
 		}
 	}
@@ -307,23 +361,11 @@ func (s *Scanner) confirmReceiptBlock(ctx context.Context, b *Block) (bool, erro
 	return current.BlockID == b.BlockID, nil
 }
 
-// queueReceipts persists a retry for this block. When the backlog is full the
-// oldest gap is dropped, and that loss is reported instead of hidden.
 func (s *Scanner) queueReceipts(b *Block, reason string) error {
-	dropped, didDrop, err := s.store.EnqueueReceiptTask(b.Number(), b.BlockID)
-	if err != nil {
+	if err := s.store.EnqueueReceiptTask(b.Number(), b.BlockID); err != nil {
 		return err
 	}
-	if didDrop {
-		key := "receipt-overflow:" + time.Now().UTC().Format("20060102")
-		if err := s.pipe.EnqueueGapKeyed(key, dropped.BlockNum, dropped.BlockHash, nil, nil,
-			"回执补查队列已满，最早未核实的区块已被移出队列；节点可能未保存交易回执"); err != nil {
-			return err
-		}
-	}
-	if !didDrop && reason != "" {
-		s.log.Printf("queued receipt task for block %d: %s", b.Number(), reason)
-	}
+	s.log.Printf("queued receipt task for block %d: %s", b.Number(), reason)
 	return nil
 }
 
@@ -350,7 +392,7 @@ func (s *Scanner) reconcileBlockAlerts(b *Block) error {
 		if _, ok := present[rec.TxID]; ok {
 			continue
 		}
-		queued, err := s.store.EnqueueCorrection(rec.Key, formatCorrection(rec), formatCorrectionPhone(rec))
+		queued, err := s.store.EnqueueCorrection(rec.Key, formatCorrection(rec), correctionPhone(s.cfg, rec))
 		if err != nil {
 			return fmt.Errorf("persist correction for tx %s: %w", rec.TxID, err)
 		}
@@ -366,7 +408,7 @@ func (s *Scanner) reconcileBlockAlerts(b *Block) error {
 // reconcileRecent rechecks alerts at recent heights that were written after the
 // scanner processed the block (the usual realtime race) or that were not yet
 // verified against the canonical chain.
-func (s *Scanner) reconcileRecent(ctx context.Context, head *Block) error {
+func (s *Scanner) reconcileRecent(ctx context.Context) error {
 	from := s.cursor - maxRecent + 1
 	if from < 0 {
 		from = 0
@@ -394,15 +436,10 @@ func (s *Scanner) reconcileRecent(ctx context.Context, head *Block) error {
 		nums = nums[:6]
 	}
 	for _, num := range nums {
-		var b *Block
-		if head != nil && num == head.Number() {
-			b = head
-		} else {
-			var err error
-			b, err = s.src.BlockByNum(ctx, num)
-			if err != nil {
-				continue
-			}
+		// The polled header contains no transactions.
+		b, err := s.src.BlockByNum(ctx, num)
+		if err != nil {
+			return err
 		}
 		if err := s.reconcileBlockAlerts(b); err != nil {
 			return err
@@ -438,7 +475,7 @@ func (s *Scanner) handleReorg(ctx context.Context, head int64) error {
 		ref := s.recent[i]
 		block, err := s.src.BlockByNum(ctx, ref.Num)
 		if err != nil || block == nil {
-			continue
+			return fmt.Errorf("cannot verify ancestor at block %d: %v", ref.Num, err)
 		}
 		if block.BlockID == ref.Hash {
 			ancestorNum, ancestorHash = ref.Num, ref.Hash
@@ -513,12 +550,12 @@ func (s *Scanner) finishRecheck() {
 		// will alert on the new block separately. USDT is matched by its exact
 		// log key instead: the same transaction can execute differently after a
 		// reorg, and suppressing the correction by txid could hide that.
-		if rec.Kind != KindUSDTTransfer {
+		if rec.Kind != KindUSDTTransfer && rec.Kind != KindApproval {
 			if _, seen := rc.seenTx[rec.TxID]; seen {
 				continue
 			}
 		}
-		queued, err := s.store.EnqueueCorrection(rec.Key, formatCorrection(rec), formatCorrectionPhone(rec))
+		queued, err := s.store.EnqueueCorrection(rec.Key, formatCorrection(rec), correctionPhone(s.cfg, rec))
 		if err != nil {
 			s.log.Printf("correction for tx %s not persisted, will retry: %v", rec.TxID, err)
 			failed = true

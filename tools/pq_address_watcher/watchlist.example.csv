@@ -1,6 +1,7 @@
-# Columns: address,min_trx,min_usdt
+# Columns: address,min_trx,min_usdt,dormant
 # Both thresholds are decimal amounts; 0 alerts on any outgoing transfer.
-# Permission updates are always reported regardless of thresholds.
-address,min_trx,min_usdt
-TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,100,1000
-T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,100000,1000000
+# USDT approvals and permission updates ignore both thresholds.
+# Optional dormant=true also reports every other owner-initiated transaction.
+address,min_trx,min_usdt,dormant
+TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,100,1000,true
+T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,100000,1000000,false

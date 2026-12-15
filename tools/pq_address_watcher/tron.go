@@ -23,8 +23,11 @@ var ErrAccountNotFound = errors.New("account not found")
 
 // AccountInfo is the subset of wallet/getaccount used in alert messages.
 type AccountInfo struct {
-	Address     string `json:"address"`
-	AccountName string `json:"account_name"`
+	Address     string       `json:"address"`
+	AccountName string       `json:"account_name"`
+	Owner       *permission  `json:"owner_permission"`
+	Witness     *permission  `json:"witness_permission"`
+	Actives     []permission `json:"active_permission"`
 }
 
 // Name decodes account_name, which the HTTP API may return as plain text or as
@@ -43,7 +46,7 @@ func (a AccountInfo) Name() string {
 }
 
 // Block is the subset of protocol.Block returned by wallet/getblockbynum and
-// wallet/getnowblock that the watcher needs.
+// wallet/getblock that the watcher needs.
 type Block struct {
 	BlockID      string        `json:"blockID"`
 	BlockHeader  BlockHeader   `json:"block_header"`
@@ -213,10 +216,10 @@ func (c *TRONClient) post(ctx context.Context, path string, req, out any) error 
 
 func (c *TRONClient) NowBlock(ctx context.Context) (*Block, error) {
 	var block Block
-	if err := c.post(ctx, "/wallet/getnowblock", struct{}{}, &block); err != nil {
+	if err := c.post(ctx, "/wallet/getblock", map[string]bool{"detail": false}, &block); err != nil {
 		return nil, err
 	}
-	if block.BlockID == "" {
+	if block.BlockID == "" || block.TimestampMS() <= 0 || block.Number() <= 0 {
 		return nil, ErrBlockNotFound
 	}
 	return &block, nil
@@ -230,7 +233,7 @@ func (c *TRONClient) BlockByNum(ctx context.Context, num int64) (*Block, error) 
 	if err := c.post(ctx, "/wallet/getblockbynum", req, &block); err != nil {
 		return nil, err
 	}
-	if block.BlockID == "" {
+	if block.BlockID == "" || block.Number() != num {
 		return nil, ErrBlockNotFound
 	}
 	return &block, nil

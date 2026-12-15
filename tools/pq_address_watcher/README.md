@@ -1,23 +1,24 @@
 # PQ Address Watcher
 
 Watches a list of high-value TRON accounts on one FullNode and sends a Slack
-webhook alert as soon as one of them sends TRX or USDT, or changes account
-permissions. Alerts are sent for newly packed blocks; the watcher does not wait
-for solidification.
+webhook alert for transfers, permission changes, USDT approvals and optional
+dormant-account activity. Alerts go out on newly packed blocks before solidification.
 
 ## Features
 
 - Per-address thresholds in a hot-reloaded CSV (`min_trx`, `min_usdt`). `0`
-  alerts on any outgoing transfer; permission updates ignore both thresholds.
+  alerts on any outgoing transfer. Permission changes and USDT approvals
+  bypass both thresholds.
 - TRX transfers, including TRX attached to a contract call and internal TRX
   transfers when the node stores them.
 - USDT `Transfer` logs matched on the log sender, so a third-party
   `transferFrom` debit of a watched account is reported even when the watched
   account did not initiate the transaction.
-- Realtime ZeroMQ `transactionTrigger` for low latency; the block scanner is the
+- Realtime ZeroMQ `transactionTrigger` for TRX transfers. The block scanner is the
   authoritative path and works with ZeroMQ disabled.
-- Failed TRX or USDT transactions are reported as attempts that did not take
-  effect, not as completed transfers.
+- Failed TRX transfers and direct USDT `transfer` or `transferFrom` calls
+  with a known failure result are labelled as attempts. Amount thresholds
+  still apply. A reverted indirect call may leave no observable token movement.
 - Durable outbox with retries. An alert is delivered before its correction, and
   recent alerts are rechecked against the canonical chain.
 - When transaction receipts are unavailable, the block is queued for retry and a
@@ -61,7 +62,7 @@ docker compose run --rm --entrypoint sh pq-address-watcher \
 | `zmq_endpoint` | empty | Node ZeroMQ endpoint, for example `tcp://host.docker.internal:5555`. Empty disables realtime alerts. |
 | `webhook_url` | required | Slack-compatible incoming webhook. Receives `{"text": "..."}`. |
 | `phone_alert_url` | empty | Optional phone escalation endpoint. Receives `{"message": "..."}`; failures never block Slack. |
-| `usdt_contract` | mainnet USDT | Base58 contract whose `Transfer` logs are decoded. |
+| `usdt_contract` | mainnet USDT | Base58 contract whose `Transfer` and `Approval` logs are decoded. |
 | `start_block` | `0` | `0` follows the chain head. A positive height backfills from that block. |
 | `poll_interval_seconds` | `1` | Scanner interval when caught up. |
 | `webhook_timeout_seconds` | `10` | Per-attempt webhook timeout. |
@@ -71,17 +72,23 @@ docker compose run --rm --entrypoint sh pq-address-watcher \
 
 ## Watchlist
 
-`watchlist.csv` has three columns:
+`watchlist.csv` accepts the original three columns and an optional fourth flag.
 
 ```text
-address,min_trx,min_usdt
-TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,100,1000
-T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,100000,1000000
+address,min_trx,min_usdt,dormant
+TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,100,1000,true
+T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,100000,1000000,false
 ```
 
 - `address` — base58 TRON address.
 - `min_trx` — decimal TRX; outgoing TRX at or above it is reported.
 - `min_usdt` — decimal USDT; outgoing USDT at or above it is reported.
+- `dormant` — set to `true` for a manually identified dormant account.
+  Blank or omitted means `false`. Each packed transaction initiated by that
+  address qualifies, including below-threshold transfers, voting, staking and
+  failed calls. A specific alert for that account in the same scan takes
+  precedence. A delayed receipt can add a more specific alert later.
+  Passive deposits and third-party debits do not qualify as active use.
 
 A header row is optional; blank lines and lines starting with `#` are ignored.
 A malformed file keeps the previous list in place and logs the error.
@@ -106,13 +113,19 @@ A malformed file keeps the previous list in place and logs the error.
   `transferFrom`; otherwise it asks the operator to verify.
 - A failed transaction keeps the alert but is labelled as an attempt that did not
   take effect.
-- Incoming transfers, other TRC20 tokens, TRC10, staking, voting and fees are not
-  reported.
+- An `Approval` log reports the owner's spender and allowance, including zero
+  (revocation) and maximum uint256 (unlimited). It does not imply a transfer.
+- Permission alerts compare Owner, Witness and Active thresholds, keys, weights
+  and operation masks against a prior snapshot. When caught up the scanner
+  samples one account per idle poll and checks that the tip stayed unchanged.
+  Successful updates advance the baseline in transaction order. After a list
+  change or rollback the baseline may be unavailable. The alert then explicitly
+  labels the submitted configuration without claiming a historical comparison.
 - An alert means "candidate account activity", not proof of a PQ attack.
 
 ## Node Requirements
 
-The HTTP API must expose `wallet/getnowblock`, `wallet/getblockbynum`,
+The HTTP API must expose `wallet/getblock` with `detail=false`, `wallet/getblockbynum`,
 `wallet/gettransactioninfobyblocknum` and `wallet/getaccount`. Transaction
 receipts must be kept (`storage.transHistory.switch = "on"`, the default).
 
@@ -162,6 +175,32 @@ Send a test message:
 ./pq_address_watcher -config config.json -watchlist watchlist.csv -ping-webhook
 ```
 
-Notifications are delivered at least once. A receiver that returns 200 after only
-logging the alert counts as delivered, so point the webhook at a channel that
-actually pages the on-call engineer.
+The scanner checks block timestamps as well as height. A head older than
+15 seconds, a scanned block older than 30 seconds, or continuous scan failures
+for 15 seconds opens one incident. Evaluation runs after each step, so request
+timeouts and polling affect timing. Check host clock synchronization. Backfills
+can also open an incident. A fresh, fully caught-up scan sends one recovery.
+A node reporting a lower height cannot by itself trigger a rewind. The watcher
+uses a single FullNode. A stopped process cannot send its own outage alert.
+
+Health output includes `head_age_seconds`, `scan_age_seconds`, `incident_since`
+(Unix seconds, zero when closed), and `phone_pending`. The receipt backlog
+includes overflow ranges. After 5,000 queued blocks, additional heights are
+saved as ranges and promoted as slots free up. They are read from the current
+canonical chain. Recovery requires the node to retain those receipts.
+
+Slack and configured phone webhooks have independent delivery workers, backoff
+and ordering. Outbox counts are per destination. Phone retries pause while
+the endpoint is disabled. Delivery is at least once. JSON acknowledgements
+with `ok: false` or `success: false` trigger retries, as do non-2xx responses.
+Slack's plain `ok` is accepted. Verify paging at the receiver.
+
+## Upgrade and rollback
+
+Stop the old container and back up the data volume, configuration and CSV
+together. Keep the same volume when starting this build. It reads version 2
+state, separates combined pending deliveries and writes version 3 state.
+Before rolling back, drain pending deliveries and receipt retries if possible.
+Stop the watcher and restore the pre-upgrade volume and CSV with the previous
+image. Replaying from that cursor may repeat notifications. Older versions
+cannot safely interpret independent phone deliveries or overflow ranges.

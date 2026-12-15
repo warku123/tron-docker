@@ -112,7 +112,8 @@ func (r *RealtimeSubscriber) handleEvent(ev EventTrigger) {
 	}
 
 	kind, amountSun, to := classifyEvent(ev)
-	if kind == "" {
+	// Permission diffs require the complete update in the block body.
+	if kind == "" || kind == KindPermissionUpdate {
 		return
 	}
 	a := Activity{
@@ -142,7 +143,7 @@ func (r *RealtimeSubscriber) handleRemoved(ev EventTrigger) {
 	if !ok || rec.Corrected {
 		return
 	}
-	queued, err := r.store.EnqueueCorrection(key, formatCorrection(rec), formatCorrectionPhone(rec))
+	queued, err := r.store.EnqueueCorrection(key, formatCorrection(rec), correctionPhone(r.cfg, rec))
 	if err != nil {
 		r.log.Printf("realtime rollback correction not persisted; the scanner will reconcile: %v", err)
 		return

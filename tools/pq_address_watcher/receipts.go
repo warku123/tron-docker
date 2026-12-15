@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math/big"
 	"strings"
 	"time"
 )
@@ -36,6 +37,9 @@ func blockHasContractCalls(b *Block) bool {
 func receiptsByTxID(b *Block, infos []TransactionInfo) map[string]*TransactionInfo {
 	byID := make(map[string]*TransactionInfo, len(infos))
 	for i := range infos {
+		if infos[i].BlockNumber != 0 && infos[i].BlockNumber != b.Number() {
+			continue
+		}
 		if infos[i].ID != "" {
 			byID[infos[i].ID] = &infos[i]
 		}
@@ -45,7 +49,7 @@ func receiptsByTxID(b *Block, infos []TransactionInfo) map[string]*TransactionIn
 			if _, ok := byID[tx.TxID]; ok {
 				continue
 			}
-			if infos[i].ID == "" {
+			if infos[i].ID == "" && (infos[i].BlockNumber == 0 || infos[i].BlockNumber == b.Number()) {
 				byID[tx.TxID] = &infos[i]
 			}
 		}
@@ -78,7 +82,7 @@ func receiptActivities(b *Block, byID map[string]*TransactionInfo, wl *Watchlist
 				continue
 			}
 			a.Initiator = initiator
-			a.ApprovalDebit = isApprovalDebit(tx, contractHex, a.Owner)
+			a.ApprovalDebit = a.Kind == KindUSDTTransfer && isApprovalDebit(tx, contractHex, a.Owner)
 			out = append(out, a)
 		}
 		out = append(out, internalTRXActivities(tx, info, b, wl, initiator)...)
@@ -117,12 +121,41 @@ func isApprovalDebit(tx Transaction, contractHex, from string) bool {
 	return false
 }
 
+const usdtApprovalTopic = "8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925"
+
+func allowanceText(data string) string {
+	data = trimHexPrefix(data)
+	if len(data) != 64 {
+		return ""
+	}
+	n, ok := new(big.Int).SetString(data, 16)
+	if !ok || n.Sign() < 0 || strings.ContainsAny(data, "+-") {
+		return ""
+	}
+	if n.Sign() == 0 {
+		return "0 USDT（撤销）"
+	}
+	if strings.EqualFold(data, strings.Repeat("f", 64)) {
+		return "无限额度（uint256 最大值）"
+	}
+	if n.IsInt64() {
+		return formatUSDT(n.Int64()) + " USDT"
+	}
+	raw := n.String()
+	return raw[:len(raw)-6] + "." + raw[len(raw)-6:] + " USDT"
+}
+
 func usdtActivityFromLog(tx Transaction, lg Log, index int, b *Block, contract string) (Activity, bool) {
 	logContract, err := LogAddressToBase58(lg.Address)
 	if err != nil || logContract != contract {
 		return Activity{}, false
 	}
-	if len(lg.Topics) < 3 || !strings.EqualFold(trimHexPrefix(lg.Topics[0]), usdtTransferTopic) {
+	if len(lg.Topics) != 3 || (tx.Result() != "" && tx.Result() != "SUCCESS") {
+		return Activity{}, false
+	}
+	topic := trimHexPrefix(lg.Topics[0])
+	approval := strings.EqualFold(topic, usdtApprovalTopic)
+	if !approval && !strings.EqualFold(topic, usdtTransferTopic) {
 		return Activity{}, false
 	}
 	from, err := TopicAddressToBase58(lg.Topics[1])
@@ -133,11 +166,7 @@ func usdtActivityFromLog(tx Transaction, lg Log, index int, b *Block, contract s
 	if err != nil {
 		return Activity{}, false
 	}
-	amount, err := parseHexAmount(lg.Data)
-	if err != nil || amount <= 0 {
-		return Activity{}, false
-	}
-	return Activity{
+	a := Activity{
 		Key:          fmt.Sprintf("%s:usdt:%d:%s", tx.TxID, index, b.BlockID),
 		TxID:         tx.TxID,
 		BlockNum:     b.Number(),
@@ -147,101 +176,94 @@ func usdtActivityFromLog(tx Transaction, lg Log, index int, b *Block, contract s
 		To:           to,
 		ContractType: "TriggerSmartContract",
 		Kind:         KindUSDTTransfer,
-		AmountUSDT:   amount,
 		Result:       tx.Result(),
 		Source:       "scan",
-	}, true
+	}
+	if approval {
+		a.Kind = KindApproval
+		a.Allowance = allowanceText(lg.Data)
+		return a, a.Allowance != ""
+	}
+	a.AmountUSDT, err = parseHexAmount(lg.Data)
+	return a, err == nil && a.AmountUSDT > 0
 }
 
-// inferredUSDTTransfers decodes transfer/transferFrom calldata for watched
-// senders. It is used only when receipts are unavailable: the fields are
-// inferred from the request, not confirmed by an execution log.
-func inferredUSDTTransfers(b *Block, wl *Watchlist, contract string) []string {
+// A reverted direct call has no Transfer log. Calldata is evidence of an
+// attempt only and must never be used to assert that a debit succeeded.
+func requestedUSDT(b *Block, wl *Watchlist, contract string, failedOnly bool) []Activity {
 	contractHex, err := Base58ToHexAddress(contract)
 	if err != nil {
 		return nil
 	}
-	var out []string
+	var out []Activity
 	for _, tx := range b.Transactions {
-		for _, c := range tx.RawData.Contract {
+		if failedOnly && (tx.Result() == "" || tx.Result() == "SUCCESS") {
+			continue
+		}
+		for ci, c := range tx.RawData.Contract {
 			if ContractTypeName(c) != "TriggerSmartContract" {
 				continue
 			}
 			var v callValue
-			if err := json.Unmarshal(c.Parameter.Value, &v); err != nil {
-				continue
-			}
-			if !strings.EqualFold(trimHexPrefix(v.ContractAddress), trimHexPrefix(contractHex)) {
+			if json.Unmarshal(c.Parameter.Value, &v) != nil || !strings.EqualFold(trimHexPrefix(v.ContractAddress), contractHex) {
 				continue
 			}
 			data := trimHexPrefix(v.Data)
-			if len(data) < 8 {
+			if len(data) < 136 {
 				continue
 			}
-			selector := strings.ToLower(data[:8])
+			from := toBase58(v.OwnerAddress)
+			if from == "" {
+				continue
+			}
+			initiator := from
 			words := data[8:]
-			var fromWord, toWord, amountWord string
-			switch selector {
-			case "a9059cbb": // transfer(address,uint256)
-				if len(words) < 128 || v.OwnerAddress == "" {
-					continue
-				}
-				fromWord = topicWordFromHex(v.OwnerAddress)
-				toWord = words[:64]
-				amountWord = words[64:128]
-			case "23b872dd": // transferFrom(address,address,uint256)
+			switch strings.ToLower(data[:8]) {
+			case "a9059cbb":
+			case "23b872dd":
 				if len(words) < 192 {
 					continue
 				}
-				fromWord = words[:64]
-				toWord = words[64:128]
-				amountWord = words[128:192]
+				from, err = TopicAddressToBase58(words[:64])
+				if err != nil {
+					continue
+				}
+				words = words[64:]
 			default:
 				continue
 			}
-			if strings.Trim(fromWord, "0") == "" {
+			if _, ok := wl.Lookup(from); !ok {
 				continue
 			}
-			from, err := TopicAddressToBase58(fromWord)
+			to, err := TopicAddressToBase58(words[:64])
 			if err != nil {
 				continue
 			}
-			to, err := TopicAddressToBase58(toWord)
-			if err != nil {
-				continue
-			}
-			if _, watched := wl.Lookup(from); !watched {
-				continue
-			}
-			amount, err := parseHexAmount(amountWord)
+			amount, err := parseHexAmount(words[64:128])
 			if err != nil || amount <= 0 {
 				continue
 			}
-			out = append(out, fmt.Sprintf("%s: %s → %s %s USDT（按参数推断，结果 %s）",
-				shortHash(tx.TxID), from, to, formatUSDT(amount), orUnknown(tx.Result())))
-			break
+			out = append(out, Activity{
+				Key: fmt.Sprintf("%s:attempt:%d:%s", tx.TxID, ci, b.BlockID), TxID: tx.TxID,
+				BlockNum: b.Number(), BlockHash: b.BlockID, BlockTimeMS: b.TimestampMS(),
+				Owner: from, Initiator: initiator, To: to, ContractType: ContractTypeName(c),
+				Kind: KindUSDTTransfer, AmountUSDT: amount, Result: tx.Result(), Source: "scan",
+				Note: "按调用参数识别转出请求",
+			})
 		}
 	}
 	return out
 }
 
-// topicWordFromHex turns a 21-byte hex address into a 32-byte log word.
-func topicWordFromHex(addr string) string {
-	s := trimHexPrefix(addr)
-	switch {
-	case len(s) == 42 && strings.HasPrefix(s, "41"):
-		s = s[2:]
-	case len(s) == 40:
-	default:
-		return ""
+func inferredUSDTTransfers(b *Block, wl *Watchlist, contract string) []string {
+	var out []string
+	for _, a := range requestedUSDT(b, wl, contract, false) {
+		out = append(out, fmt.Sprintf("%s: %s → %s %s USDT（按参数推断，结果 %s）", shortHash(a.TxID), a.Owner, a.To, formatUSDT(a.AmountUSDT), orUnknown(a.Result)))
 	}
-	if len(s) == 0 {
-		return ""
-	}
-	return strings.Repeat("0", 64-len(s)) + s
+	return out
 }
 
-// contract executed. The node only returns these when it stores internal
+// internalTRXActivities extracts transfers made while a contract executed. The node only returns these when it stores internal
 // transactions (vm.saveInternalTx); the alert says so through its coverage
 // documentation. Rejected internal calls are not transfers and are skipped.
 func internalTRXActivities(tx Transaction, info *TransactionInfo, b *Block, wl *Watchlist, initiator string) []Activity {
@@ -335,7 +357,7 @@ func (w *ReceiptWorker) process(ctx context.Context, task ReceiptTask) {
 		w.fail(task, err)
 		return
 	}
-	if block.BlockID != task.BlockHash {
+	if task.BlockHash != "" && block.BlockID != task.BlockHash {
 		// The height was replaced by a fork. The scanner reconciles alerts; this
 		// receipt task no longer describes a canonical block.
 		w.log.Printf("receipt retry: block %d hash changed (%s -> %s), dropping task",
@@ -369,7 +391,11 @@ func (w *ReceiptWorker) process(ctx context.Context, task ReceiptTask) {
 			w.fail(task, verifyErr)
 			return
 		}
-		if current.BlockID != task.BlockHash {
+		if current.BlockID != block.BlockID {
+			if task.BlockHash == "" {
+				w.fail(task, fmt.Errorf("canonical block changed during range retry"))
+				return
+			}
 			w.log.Printf("receipt retry: block %d changed while receipts were read, dropping task",
 				task.BlockNum)
 			w.store.CompleteReceiptTask(task.BlockNum, task.BlockHash, false)

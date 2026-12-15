@@ -10,27 +10,29 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"strings"
+	"sync"
 	"time"
 )
 
 // Notifier drains the durable outbox. A failed webhook call stays in the
 // outbox and is retried with exponential backoff.
 type Notifier struct {
-	cfg   *Config
-	store *Store
-	log   *log.Logger
-	http  *http.Client
-	kick  chan struct{}
+	cfg       *Config
+	store     *Store
+	log       *log.Logger
+	http      *http.Client
+	kick      chan struct{}
+	phoneKick chan struct{}
 }
 
 func NewNotifier(cfg *Config, store *Store, logger *log.Logger) *Notifier {
 	return &Notifier{
-		cfg:   cfg,
-		store: store,
-		log:   logger,
-		http:  &http.Client{Timeout: cfg.WebhookTimeout()},
-		kick:  make(chan struct{}, 1),
+		cfg:       cfg,
+		store:     store,
+		log:       logger,
+		http:      &http.Client{Timeout: cfg.WebhookTimeout()},
+		phoneKick: make(chan struct{}, 1),
+		kick:      make(chan struct{}, 1),
 	}
 }
 
@@ -39,9 +41,20 @@ func (n *Notifier) Kick() {
 	case n.kick <- struct{}{}:
 	default:
 	}
+	select {
+	case n.phoneKick <- struct{}{}:
+	default:
+	}
 }
 
 func (n *Notifier) Run(ctx context.Context) {
+	if n.cfg.PhoneAlertURL != "" {
+		go n.runChannel(ctx, true, n.phoneKick)
+	}
+	n.runChannel(ctx, false, n.kick)
+}
+
+func (n *Notifier) runChannel(ctx context.Context, phone bool, kick <-chan struct{}) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -49,19 +62,28 @@ func (n *Notifier) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-		case <-n.kick:
+		case <-kick:
 		}
-		n.Flush(ctx)
+		n.flushChannel(ctx, phone)
 	}
 }
 
 func (n *Notifier) Flush(ctx context.Context) {
-	for _, p := range n.store.Due(time.Now().Unix(), 20) {
+	var wg sync.WaitGroup
+	if n.cfg.PhoneAlertURL != "" {
+		wg.Go(func() { n.flushChannel(ctx, true) })
+	}
+	n.flushChannel(ctx, false)
+	wg.Wait()
+}
+
+func (n *Notifier) flushChannel(ctx context.Context, phone bool) {
+	for _, p := range n.store.dueChannel(time.Now().Unix(), 20, phone) {
 		if ctx.Err() != nil {
 			return
 		}
 		if err := n.deliver(ctx, p); err != nil {
-			n.log.Printf("webhook delivery failed for %s (attempt %d): %v", p.Key, p.Attempts+1, err)
+			n.log.Printf("webhook delivery failed for %s (phone=%t attempt %d): %v", p.Key, p.Phone, p.Attempts+1, err)
 			n.store.Complete(p.ID, err)
 			continue
 		}
@@ -70,16 +92,10 @@ func (n *Notifier) Flush(ctx context.Context) {
 }
 
 func (n *Notifier) deliver(ctx context.Context, p Pending) error {
-	if err := n.postJSON(ctx, n.cfg.WebhookURL, map[string]string{"text": p.Text}); err != nil {
-		return err
+	if p.Phone {
+		return n.postJSON(ctx, n.cfg.PhoneAlertURL, map[string]string{"message": p.PhoneText})
 	}
-	if p.PhoneText != "" && n.cfg.PhoneAlertURL != "" {
-		if err := n.postJSON(ctx, n.cfg.PhoneAlertURL, map[string]string{"message": p.PhoneText}); err != nil {
-			// Phone escalation is best effort and never blocks the Slack alert.
-			n.log.Printf("phone alert failed for %s: %v", p.Key, err)
-		}
-	}
-	return nil
+	return n.postJSON(ctx, n.cfg.WebhookURL, map[string]string{"text": p.Text})
 }
 
 func (n *Notifier) postJSON(ctx context.Context, url string, payload any) error {
@@ -109,12 +125,27 @@ func SendWebhook(ctx context.Context, client *http.Client, endpoint string, payl
 		return err
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncate(string(respBody), 200))
+		return fmt.Errorf("webhook HTTP %d", resp.StatusCode)
 	}
-	if strings.Contains(string(respBody), `"ok":false`) {
-		return fmt.Errorf("receiver rejected the payload: %s", truncate(string(respBody), 200))
+	const maxResponse = 64 << 10
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if err != nil || len(data) > maxResponse {
+		return errors.New("invalid webhook response size or read failure")
+	}
+	data = bytes.TrimSpace(data)
+	// Plain Slack "ok", empty HTTP 204, and legacy non-JSON acknowledgements.
+	if len(data) > 0 && data[0] == '{' {
+		var reply struct {
+			OK      *bool `json:"ok"`
+			Success *bool `json:"success"`
+		}
+		if json.Unmarshal(data, &reply) != nil {
+			return errors.New("malformed webhook acknowledgement")
+		}
+		if (reply.OK != nil && !*reply.OK) || (reply.Success != nil && !*reply.Success) {
+			return errors.New("webhook rejected payload")
+		}
 	}
 	return nil
 }

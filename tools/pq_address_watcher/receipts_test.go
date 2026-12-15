@@ -105,7 +105,7 @@ func TestReceiptWorkerReportsThirdPartyAuthorizedUSDTDebit(t *testing.T) {
 	pipe := receiptTestPipeline(cfg, wl, store)
 	worker := NewReceiptWorker(cfg, chain, wl, store, pipe, log.New(io.Discard, "", 0))
 
-	if _, _, err := store.EnqueueReceiptTask(70, block.BlockID); err != nil {
+	if err := store.EnqueueReceiptTask(70, block.BlockID); err != nil {
 		t.Fatal(err)
 	}
 	tasks := store.DueReceiptTasks(time.Now().Unix(), 1)
@@ -139,7 +139,7 @@ func TestUSDTAlertDoesNotClaimApprovalForGenericCaller(t *testing.T) {
 	pipe := receiptTestPipeline(cfg, wl, store)
 	worker := NewReceiptWorker(cfg, chain, wl, store, pipe, log.New(io.Discard, "", 0))
 
-	if _, _, err := store.EnqueueReceiptTask(75, block.BlockID); err != nil {
+	if err := store.EnqueueReceiptTask(75, block.BlockID); err != nil {
 		t.Fatal(err)
 	}
 	tasks := store.DueReceiptTasks(time.Now().Unix(), 1)
@@ -169,7 +169,7 @@ func TestReceiptWorkerEmitsCoverageGapAfterRepeatedFailures(t *testing.T) {
 	pipe := receiptTestPipeline(cfg, wl, store)
 	worker := NewReceiptWorker(cfg, chain, wl, store, pipe, log.New(io.Discard, "", 0))
 
-	if _, _, err := store.EnqueueReceiptTask(80, block.BlockID); err != nil {
+	if err := store.EnqueueReceiptTask(80, block.BlockID); err != nil {
 		t.Fatal(err)
 	}
 	store.mu.Lock()
@@ -292,7 +292,7 @@ func TestReceiptWorkerDropsTaskWhenBlockChangesDuringReceiptFetch(t *testing.T) 
 	}}
 	worker := NewReceiptWorker(cfg, race, wl, store, pipe, log.New(io.Discard, "", 0))
 
-	if _, _, err := store.EnqueueReceiptTask(95, blockA.BlockID); err != nil {
+	if err := store.EnqueueReceiptTask(95, blockA.BlockID); err != nil {
 		t.Fatal(err)
 	}
 	tasks := store.DueReceiptTasks(time.Now().Unix(), 1)

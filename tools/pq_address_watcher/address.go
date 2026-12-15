@@ -93,6 +93,9 @@ func TopicAddressToBase58(topic string) (string, error) {
 	if len(s) != 64 {
 		return "", fmt.Errorf("topic is %d hex characters, want 64", len(s))
 	}
+	if s[:24] != strings.Repeat("0", 24) {
+		return "", errors.New("nonzero address padding")
+	}
 	return HexAddressToBase58("41" + s[24:])
 }
 

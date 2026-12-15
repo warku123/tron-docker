@@ -210,7 +210,7 @@ func TestStoreReceiptTasksPersistAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.EnqueueReceiptTask(42, "hash42"); err != nil {
+	if err := s.EnqueueReceiptTask(42, "hash42"); err != nil {
 		t.Fatal(err)
 	}
 	reopened, err := OpenStore(path, logger)

@@ -91,7 +91,7 @@ func runPingWebhook(cfg *Config, wl *Watchlist) int {
 	text := fmt.Sprintf(":test_tube: *仅测试 — pq-address-watcher 连通性检查*\n"+
 		"> 名单: %d 个地址（版本 %s）\n"+
 		"> 节点: %s\n"+
-		"> 报警规则: 每个地址自己的 TRX/USDT 阈值，以及全部账户权限变更\n"+
+		"> 报警规则: 每个地址自己的 TRX/USDT 阈值，权限变更、USDT 授权及标记沉睡账户的主动交易\n"+
 		"> 本消息不代表账户活动，仅验证 Webhook 投递。",
 		wl.Len(), wl.Version(), cfg.NodeHTTP)
 
@@ -171,7 +171,16 @@ func runHealth(configPath, watchlistPath string) int {
 	// A healthy watcher has a recent cursor update, a small lag and no
 	// long-stuck outbox or receipt backlog. The state file's UpdatedAt is
 	// deliberately not used: webhook retries also touch it.
-	ok := st.LastBlockNum > 0 && stateAge <= maxAge && lag <= 120
+	headAge, scanAge := blockAges(st, now)
+	// An idle watcher may be sleeping for one configured poll interval.
+	ok := st.LastBlockNum > 0 && stateAge <= maxAge && lag >= 0 && lag <= 120 &&
+		st.IncidentSince == 0 && headAge <= staleHeadSeconds+int64(cfg.PollIntervalSeconds) && scanAge <= staleScanSeconds+int64(cfg.PollIntervalSeconds)
+	phonePending := 0
+	for _, p := range st.Outbox {
+		if p.Phone {
+			phonePending++
+		}
+	}
 	if pending > 0 && oldest > 0 && now-oldest > 600 {
 		ok = false
 	}
@@ -185,6 +194,10 @@ func runHealth(configPath, watchlistPath string) int {
 		"head_block":             st.HeadBlockNum,
 		"lag_blocks":             lag,
 		"last_scan_age_seconds":  stateAge,
+		"head_age_seconds":       headAge,
+		"scan_age_seconds":       scanAge,
+		"incident_since":         st.IncidentSince,
+		"phone_pending":          phonePending,
 		"outbox":                 pending,
 		"oldest_outbox_age_s":    oldestAge(now, oldest),
 		"receipt_backlog":        receiptPending,

@@ -12,6 +12,8 @@ const (
 	KindTRXTransfer      = "trx_transfer"
 	KindUSDTTransfer     = "usdt_transfer"
 	KindPermissionUpdate = "permission_update"
+	KindActive           = "active"
+	KindApproval         = "usdt_approval"
 	KindReceiptGap       = "receipt_gap"
 )
 
@@ -37,6 +39,8 @@ type Activity struct {
 	// ApprovalDebit is set only when the transaction directly calls the
 	// configured USDT contract with transferFrom(from, to, amount).
 	ApprovalDebit bool
+	Allowance     string
+	Permissions   *permissionSet
 }
 
 func activityKey(txID string, contractIndex int, blockHash string) string {
@@ -146,6 +150,10 @@ func activityFromContract(tx Transaction, c Contract, ci int, b *Block) (Activit
 		a.Note = "合约部署附带"
 	case "AccountPermissionUpdateContract":
 		a.Kind = KindPermissionUpdate
+		var proposed permissionSet
+		if json.Unmarshal(c.Parameter.Value, &proposed) == nil && proposed.Owner != nil {
+			a.Permissions = &proposed
+		}
 	default:
 		return Activity{}, false
 	}
@@ -171,7 +179,9 @@ func shouldNotify(a Activity, entry WatchEntry) bool {
 		return a.AmountSun >= entry.MinTRXSun
 	case KindUSDTTransfer:
 		return a.AmountUSDT >= entry.MinUSDTRaw
-	case KindPermissionUpdate:
+	case KindActive:
+		return entry.Dormant
+	case KindPermissionUpdate, KindApproval:
 		return true
 	default:
 		return false
@@ -197,6 +207,13 @@ func formatAlert(a Activity, snap accountSnapshot) string {
 	var b strings.Builder
 	failed := activityFailed(a)
 	switch a.Kind {
+	case KindActive:
+		fmt.Fprintf(&b, ":warning: *PQ 沉睡账户主动交易（已打包，未固化）*\n> 类型: %s\n", a.ContractType)
+		if failed {
+			b.WriteString("> 交易执行失败，未生效。\n")
+		}
+	case KindApproval:
+		fmt.Fprintf(&b, ":warning: *PQ 候选账户 USDT 授权变更（已打包，未固化）*\n> 授权对象: %s\n> 授权额度: %s\n", a.To, a.Allowance)
 	case KindPermissionUpdate:
 		b.WriteString(":warning: *PQ 候选账户权限变更（已打包，未固化）*\n")
 	case KindUSDTTransfer:
@@ -230,7 +247,7 @@ func formatAlert(a Activity, snap accountSnapshot) string {
 	if a.Note != "" {
 		fmt.Fprintf(&b, "> 说明: %s\n", a.Note)
 	}
-	if failed && a.Kind != KindPermissionUpdate {
+	if failed && (a.Kind == KindTRXTransfer || a.Kind == KindUSDTTransfer) {
 		if a.Kind == KindUSDTTransfer {
 			b.WriteString("> 说明: 交易执行失败，该笔 USDT 转出未生效，请核实。\n")
 		} else {
@@ -244,7 +261,7 @@ func formatAlert(a Activity, snap accountSnapshot) string {
 			b.WriteString("> 说明: 该笔转出由其他地址发起，可能通过合约调用或授权代扣完成，请与账户所有者核实。\n")
 		}
 	}
-	if a.To != "" {
+	if a.To != "" && a.Kind != KindApproval {
 		fmt.Fprintf(&b, "> 对方地址: `%s`\n", a.To)
 	}
 	fmt.Fprintf(&b, "> 交易: <https://tronscan.org/#/transaction/%s|%s>\n", a.TxID, shortHash(a.TxID))
@@ -265,6 +282,10 @@ func formatAlert(a Activity, snap accountSnapshot) string {
 func phoneAlertText(a Activity) string {
 	failed := activityFailed(a)
 	switch a.Kind {
+	case KindActive:
+		return fmt.Sprintf("PQ 告警：沉睡地址 %s 主动发起交易，结果 %s，区块 %d。", a.Owner, orUnknown(a.Result), a.BlockNum)
+	case KindApproval:
+		return fmt.Sprintf("PQ 告警：地址 %s 变更 USDT 授权，额度 %s，区块 %d。", a.Owner, a.Allowance, a.BlockNum)
 	case KindTRXTransfer:
 		if failed {
 			return fmt.Sprintf("PQ 告警：地址 %s 在区块 %d 尝试转出 %s TRX，交易执行失败，未生效。交易 %s。",
@@ -302,7 +323,10 @@ func formatCorrection(rec NotifiedRecord) string {
 	return b.String()
 }
 
-func formatCorrectionPhone(rec NotifiedRecord) string {
+func correctionPhone(cfg *Config, rec NotifiedRecord) string {
+	if cfg.PhoneAlertURL == "" {
+		return ""
+	}
 	return fmt.Sprintf("PQ 告警更正：交易 %s（原区块 %d）已被分叉回滚。",
 		rec.TxID, rec.BlockNum)
 }

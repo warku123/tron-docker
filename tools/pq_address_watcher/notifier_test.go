@@ -90,14 +90,14 @@ func TestNotifierPhoneFailureDoesNotBlockSlack(t *testing.T) {
 
 	n.Flush(context.Background())
 
-	if pending, _ := store.Stats(); pending != 0 {
-		t.Fatalf("pending = %d, want 0 after the Slack call succeeded", pending)
+	if pending := store.Snapshot().Outbox; len(pending) != 1 || !pending[0].Phone || pending[0].Attempts != 1 {
+		t.Fatalf("only phone should be retrying: %+v", pending)
 	}
 }
 
 func TestNotifierRejectsReceiverErrorPayload(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"ok":false,"error":"invalid_payload"}`))
+		_, _ = w.Write([]byte(`{"ok": false,"error":"invalid_payload"}`))
 	}))
 	defer srv.Close()
 
@@ -128,5 +128,62 @@ func TestSendWebhookErrorDoesNotLeakURL(t *testing.T) {
 		if strings.Contains(err.Error(), secret) {
 			t.Fatalf("webhook error leaked the URL: %v", err)
 		}
+	}
+}
+
+func TestIndependentDestinationsAfterRestart(t *testing.T) {
+	for _, failPhone := range []bool{true, false} {
+		var slackCalls, phoneCalls atomic.Int32
+		receiver := func(calls *atomic.Int32, fail bool) *httptest.Server {
+			return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 && fail {
+					_, _ = w.Write([]byte(`{ "ok" : false }`))
+					return
+				}
+				_, _ = w.Write([]byte("ok"))
+			}))
+		}
+		slack := receiver(&slackCalls, !failPhone)
+		phone := receiver(&phoneCalls, failPhone)
+		cfg := testNotifierConfig(slack.URL, phone.URL)
+		store := testStore(t)
+		if _, err := store.EnqueueAlert(Activity{Key: "id"}, "alert", "call"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.EnqueueCorrection("id", "correction", "correct call"); err != nil {
+			t.Fatal(err)
+		}
+		n := NewNotifier(cfg, store, store.log)
+		n.Flush(context.Background())
+		store = reopenStore(t, store)
+		n = NewNotifier(cfg, store, store.log)
+		n.Flush(context.Background())
+		st := store.Snapshot()
+		if len(st.Outbox) != 2 || st.Outbox[0].Phone != failPhone || st.Outbox[1].Phone != failPhone || st.Outbox[0].Attempts != 1 {
+			t.Fatal("incorrect independent ordering")
+		}
+		store.st.Outbox[0].NextAttempt = 0
+		n.Flush(context.Background())
+		n.Flush(context.Background())
+		if n, _ := store.Stats(); n != 0 {
+			t.Fatal("deliveries not cleared")
+		}
+		if failPhone && (phoneCalls.Load() != 3 || slackCalls.Load() != 2) || !failPhone && (phoneCalls.Load() != 2 || slackCalls.Load() != 3) {
+			t.Fatal("successful channel repeated")
+		}
+		slack.Close()
+		phone.Close()
+	}
+}
+
+func TestLegacyCombinedOutbox(t *testing.T) {
+	s := testStore(t)
+	s.st.Outbox = []Pending{{ID: "legacy", Key: "tx", Text: "slack", PhoneText: "call", Attempts: 2}}
+	if err := s.saveAlertsLocked(); err != nil {
+		t.Fatal(err)
+	}
+	st := reopenStore(t, s).Snapshot()
+	if len(st.Outbox) != 2 || st.Outbox[0].Attempts != 2 || !st.Outbox[1].Phone || st.Outbox[1].Attempts != 0 || st.Outbox[1].PhoneText != "call" {
+		t.Fatal("legacy retry migration failed")
 	}
 }

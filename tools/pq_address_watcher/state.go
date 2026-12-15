@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -14,7 +15,7 @@ import (
 )
 
 const (
-	stateVersion    = 2
+	stateVersion    = 3
 	maxNotified     = 2000
 	maxOutbox       = 10000
 	maxRecent       = 128
@@ -27,8 +28,9 @@ const (
 var ErrOutboxFull = errors.New("notification outbox is full")
 
 type BlockRef struct {
-	Num  int64  `json:"num"`
-	Hash string `json:"hash"`
+	Num    int64  `json:"num"`
+	Hash   string `json:"hash"`
+	TimeMS int64  `json:"time_ms,omitempty"`
 }
 
 type NotifiedRecord struct {
@@ -49,6 +51,7 @@ type Pending struct {
 	EventKey    string `json:"event_key,omitempty"`
 	Kind        string `json:"kind"`
 	Text        string `json:"text"`
+	Phone       bool   `json:"phone,omitempty"`
 	PhoneText   string `json:"phone_text,omitempty"`
 	CreatedAt   int64  `json:"created_at"`
 	Attempts    int    `json:"attempts"`
@@ -70,37 +73,45 @@ type ReceiptTask struct {
 // alert data are persisted separately so the large alert file is not rewritten
 // for every block.
 type State struct {
-	Version          int              `json:"version"`
-	LastBlockNum     int64            `json:"last_block_num"`
-	LastBlockHash    string           `json:"last_block_hash"`
-	RecentBlocks     []BlockRef       `json:"recent_blocks"`
-	Notified         []NotifiedRecord `json:"notified"`
-	Outbox           []Pending        `json:"outbox"`
-	ReceiptTasks     []ReceiptTask    `json:"receipt_tasks"`
-	LastScanAt       int64            `json:"last_scan_at"`
-	HeadBlockNum     int64            `json:"head_block_num"`
-	WatchlistVersion string           `json:"watchlist_version"`
-	WatchlistCount   int              `json:"watchlist_count"`
-	UpdatedAt        int64            `json:"updated_at"`
+	Version          int                           `json:"version"`
+	LastBlockNum     int64                         `json:"last_block_num"`
+	LastBlockHash    string                        `json:"last_block_hash"`
+	RecentBlocks     []BlockRef                    `json:"recent_blocks"`
+	IncidentSince    int64                         `json:"incident_since,omitempty"`
+	Notified         []NotifiedRecord              `json:"notified"`
+	Outbox           []Pending                     `json:"outbox"`
+	Permissions      map[string]permissionSnapshot `json:"permissions,omitempty"`
+	HeadTimeMS       int64                         `json:"head_time_ms,omitempty"`
+	ReceiptRanges    []ReceiptRange                `json:"receipt_ranges,omitempty"`
+	ReceiptTasks     []ReceiptTask                 `json:"receipt_tasks"`
+	LastScanAt       int64                         `json:"last_scan_at"`
+	HeadBlockNum     int64                         `json:"head_block_num"`
+	WatchlistVersion string                        `json:"watchlist_version"`
+	WatchlistCount   int                           `json:"watchlist_count"`
+	UpdatedAt        int64                         `json:"updated_at"`
 }
 
 type progressState struct {
-	Version          int           `json:"version"`
-	LastBlockNum     int64         `json:"last_block_num"`
-	LastBlockHash    string        `json:"last_block_hash"`
-	RecentBlocks     []BlockRef    `json:"recent_blocks"`
-	ReceiptTasks     []ReceiptTask `json:"receipt_tasks,omitempty"`
-	LastScanAt       int64         `json:"last_scan_at"`
-	HeadBlockNum     int64         `json:"head_block_num"`
-	WatchlistVersion string        `json:"watchlist_version"`
-	WatchlistCount   int           `json:"watchlist_count"`
+	Version          int                           `json:"version"`
+	LastBlockNum     int64                         `json:"last_block_num"`
+	LastBlockHash    string                        `json:"last_block_hash"`
+	RecentBlocks     []BlockRef                    `json:"recent_blocks"`
+	Permissions      map[string]permissionSnapshot `json:"permissions,omitempty"`
+	HeadTimeMS       int64                         `json:"head_time_ms,omitempty"`
+	ReceiptRanges    []ReceiptRange                `json:"receipt_ranges,omitempty"`
+	ReceiptTasks     []ReceiptTask                 `json:"receipt_tasks,omitempty"`
+	LastScanAt       int64                         `json:"last_scan_at"`
+	HeadBlockNum     int64                         `json:"head_block_num"`
+	WatchlistVersion string                        `json:"watchlist_version"`
+	WatchlistCount   int                           `json:"watchlist_count"`
 }
 
 type alertState struct {
-	Version   int              `json:"version"`
-	Notified  []NotifiedRecord `json:"notified"`
-	Outbox    []Pending        `json:"outbox"`
-	UpdatedAt int64            `json:"updated_at"`
+	IncidentSince int64            `json:"incident_since,omitempty"`
+	Version       int              `json:"version"`
+	Notified      []NotifiedRecord `json:"notified"`
+	Outbox        []Pending        `json:"outbox"`
+	UpdatedAt     int64            `json:"updated_at"`
 }
 
 // Store owns the durable cursor, the notified-transaction index and the
@@ -138,6 +149,14 @@ func OpenStore(path string, logger *log.Logger) (*Store, error) {
 		s.st.LastBlockNum = p.LastBlockNum
 		s.st.LastBlockHash = p.LastBlockHash
 		s.st.RecentBlocks = p.RecentBlocks
+		s.st.Permissions = p.Permissions
+		for addr, v := range s.st.Permissions {
+			if v.Height > p.LastBlockNum {
+				delete(s.st.Permissions, addr)
+			}
+		}
+		s.st.HeadTimeMS = p.HeadTimeMS
+		s.st.ReceiptRanges = p.ReceiptRanges
 		s.st.ReceiptTasks = p.ReceiptTasks
 		s.st.LastScanAt = p.LastScanAt
 		s.st.HeadBlockNum = p.HeadBlockNum
@@ -155,6 +174,12 @@ func OpenStore(path string, logger *log.Logger) (*Store, error) {
 		if s.st.Outbox[i].EventKey == "" {
 			s.st.Outbox[i].EventKey = s.st.Outbox[i].Key
 		}
+	}
+	// Migrate legacy combined deliveries, preserving event order on both channels.
+	old := s.st.Outbox
+	s.st.Outbox = nil
+	for _, p := range old {
+		s.appendDelivery(p)
 	}
 	s.rebuildKnownLocked()
 	return s, nil
@@ -174,9 +199,11 @@ func (s *Store) Snapshot() State {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := s.st
+	out.Permissions = maps.Clone(s.st.Permissions)
 	out.RecentBlocks = append([]BlockRef(nil), s.st.RecentBlocks...)
 	out.Notified = append([]NotifiedRecord(nil), s.st.Notified...)
 	out.Outbox = append([]Pending(nil), s.st.Outbox...)
+	out.ReceiptRanges = append([]ReceiptRange(nil), s.st.ReceiptRanges...)
 	out.ReceiptTasks = append([]ReceiptTask(nil), s.st.ReceiptTasks...)
 	return out
 }
@@ -190,6 +217,13 @@ func (s *Store) Cursor() (int64, string, []BlockRef) {
 func (s *Store) SetCursor(num int64, hash string, recent []BlockRef, head int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if num < s.st.LastBlockNum {
+		for addr, p := range s.st.Permissions {
+			if p.Height > num {
+				delete(s.st.Permissions, addr)
+			}
+		}
+	}
 	s.st.LastBlockNum = num
 	s.st.LastBlockHash = hash
 	if len(recent) > maxRecent {
@@ -214,9 +248,37 @@ func (s *Store) SetWatchlist(version string, count int) error {
 	if s.st.WatchlistVersion == version && s.st.WatchlistCount == count {
 		return nil
 	}
+	// An address can leave and rejoin the list after unobserved changes.
+	if s.st.WatchlistVersion != version {
+		s.st.Permissions = nil
+	}
 	s.st.WatchlistVersion = version
 	s.st.WatchlistCount = count
 	return s.saveProgressLocked()
+}
+
+// Each destination has its own durable retry clock and ordering group.
+func (s *Store) appendDelivery(p Pending) {
+	if p.Phone || p.PhoneText == "" {
+		s.st.Outbox = append(s.st.Outbox, p)
+		return
+	}
+	phone := p
+	phone.ID = newID()
+	phone.Phone = true
+	phone.Text = ""
+	phone.NextAttempt = phone.CreatedAt
+	phone.Attempts = 0
+	p.PhoneText = ""
+	s.st.Outbox = append(s.st.Outbox, p, phone)
+}
+
+func (s *Store) full(phoneText string) bool {
+	count := 1
+	if phoneText != "" {
+		count++
+	}
+	return len(s.st.Outbox)+count > maxOutbox
 }
 
 // EnqueueAlert records a new confirmed match and queues its notification. It
@@ -229,7 +291,7 @@ func (s *Store) EnqueueAlert(a Activity, text, phoneText string) (bool, error) {
 	if _, ok := s.known[a.Key]; ok {
 		return false, nil
 	}
-	if len(s.st.Outbox) >= maxOutbox {
+	if s.full(phoneText) {
 		return false, ErrOutboxFull
 	}
 	s.st.Notified = append(s.st.Notified, NotifiedRecord{
@@ -242,7 +304,8 @@ func (s *Store) EnqueueAlert(a Activity, text, phoneText string) (bool, error) {
 		AmountSun:  a.AmountSun,
 		NotifiedAt: time.Now().Unix(),
 	})
-	s.st.Outbox = append(s.st.Outbox, Pending{
+	before := len(s.st.Outbox)
+	s.appendDelivery(Pending{
 		ID:          newID(),
 		Key:         a.Key,
 		EventKey:    a.Key,
@@ -255,7 +318,7 @@ func (s *Store) EnqueueAlert(a Activity, text, phoneText string) (bool, error) {
 	s.known[a.Key] = struct{}{}
 	if err := s.saveAlertsLocked(); err != nil {
 		s.st.Notified = s.st.Notified[:len(s.st.Notified)-1]
-		s.st.Outbox = s.st.Outbox[:len(s.st.Outbox)-1]
+		s.st.Outbox = s.st.Outbox[:before]
 		delete(s.known, a.Key)
 		return false, err
 	}
@@ -284,11 +347,12 @@ func (s *Store) EnqueueCorrection(key, text, phoneText string) (bool, error) {
 	if idx < 0 || s.st.Notified[idx].Corrected {
 		return false, nil
 	}
-	if len(s.st.Outbox) >= maxOutbox {
+	if s.full(phoneText) {
 		return false, ErrOutboxFull
 	}
 	s.st.Notified[idx].Corrected = true
-	s.st.Outbox = append(s.st.Outbox, Pending{
+	before := len(s.st.Outbox)
+	s.appendDelivery(Pending{
 		ID:          newID(),
 		Key:         key + ":correction",
 		EventKey:    key,
@@ -299,7 +363,7 @@ func (s *Store) EnqueueCorrection(key, text, phoneText string) (bool, error) {
 		NextAttempt: time.Now().Unix(),
 	})
 	if err := s.saveAlertsLocked(); err != nil {
-		s.st.Outbox = s.st.Outbox[:len(s.st.Outbox)-1]
+		s.st.Outbox = s.st.Outbox[:before]
 		s.st.Notified[idx].Corrected = false
 		return false, err
 	}
@@ -341,15 +405,22 @@ func (s *Store) MaxNotifiedBlock() int64 {
 	return max
 }
 
-// Due returns notifications ready for delivery. Only the oldest pending
+// Due returns Slack notifications ready for delivery. Only the oldest pending
 // notification of each event is eligible: a correction or verification must
 // never overtake the alert it refers to, even when that alert is in backoff.
 func (s *Store) Due(now int64, limit int) []Pending {
+	return s.dueChannel(now, limit, false)
+}
+
+func (s *Store) dueChannel(now int64, limit int, phone bool) []Pending {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]Pending, 0, limit)
 	blocked := make(map[string]struct{}, limit)
 	for _, p := range s.st.Outbox {
+		if p.Phone != phone {
+			continue
+		}
 		event := p.EventKey
 		if event == "" {
 			event = p.Key
@@ -405,42 +476,64 @@ func (s *Store) Stats() (pending int, oldest int64) {
 	return pending, oldest
 }
 
-// EnqueueReceiptTask records a block whose receipts still need to be read. It
-// is idempotent per block hash. When the backlog is at its ceiling the oldest
-// task is dropped and returned, so the caller can report a visible coverage
-// gap instead of silently losing the block.
-func (s *Store) EnqueueReceiptTask(num int64, hash string) (ReceiptTask, bool, error) {
+// Overflow ranges store heights only. On promotion the worker resolves the
+// current canonical hash and verifies it again before sending any alert.
+type ReceiptRange struct {
+	From      int64 `json:"from"`
+	To        int64 `json:"to"`
+	FirstSeen int64 `json:"first_seen"`
+}
+
+func (s *Store) EnqueueReceiptTask(num int64, hash string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i := range s.st.ReceiptTasks {
-		if s.st.ReceiptTasks[i].BlockNum == num && s.st.ReceiptTasks[i].BlockHash == hash {
-			return ReceiptTask{}, false, nil
+	for _, t := range s.st.ReceiptTasks {
+		if t.BlockNum == num && (t.BlockHash == hash || t.BlockHash == "") {
+			return nil
 		}
 	}
-	var dropped ReceiptTask
-	var didDrop bool
-	if len(s.st.ReceiptTasks) >= maxReceiptTasks {
-		dropped = s.st.ReceiptTasks[0]
-		didDrop = true
-		s.st.ReceiptTasks = append([]ReceiptTask(nil), s.st.ReceiptTasks[1:]...)
+	for _, r := range s.st.ReceiptRanges {
+		if num >= r.From && num <= r.To {
+			return nil
+		}
 	}
 	now := time.Now().Unix()
-	s.st.ReceiptTasks = append(s.st.ReceiptTasks, ReceiptTask{
-		BlockNum:    num,
-		BlockHash:   hash,
-		FirstSeen:   now,
-		NextAttempt: now,
-	})
-	if err := s.saveProgressLocked(); err != nil {
-		if len(s.st.ReceiptTasks) > 0 {
-			s.st.ReceiptTasks = s.st.ReceiptTasks[:len(s.st.ReceiptTasks)-1]
+	if len(s.st.ReceiptTasks) >= maxReceiptTasks {
+		before := s.st.ReceiptRanges
+		n := len(before)
+		extended := n > 0 && before[n-1].To+1 == num
+		if extended {
+			s.st.ReceiptRanges[n-1].To = num
+		} else {
+			s.st.ReceiptRanges = append(before, ReceiptRange{From: num, To: num, FirstSeen: now})
 		}
-		if didDrop {
-			s.st.ReceiptTasks = append([]ReceiptTask{dropped}, s.st.ReceiptTasks...)
+		if err := s.saveProgressLocked(); err != nil {
+			s.st.ReceiptRanges = before
+			if extended {
+				s.st.ReceiptRanges[n-1].To--
+			}
+			return err
 		}
-		return ReceiptTask{}, false, err
+		return nil
 	}
-	return dropped, didDrop, nil
+	s.st.ReceiptTasks = append(s.st.ReceiptTasks, ReceiptTask{BlockNum: num, BlockHash: hash, FirstSeen: now, NextAttempt: now})
+	if err := s.saveProgressLocked(); err != nil {
+		s.st.ReceiptTasks = s.st.ReceiptTasks[:len(s.st.ReceiptTasks)-1]
+		return err
+	}
+	return nil
+}
+
+func (s *Store) promoteReceipt() {
+	if len(s.st.ReceiptRanges) == 0 {
+		return
+	}
+	r := &s.st.ReceiptRanges[0]
+	s.st.ReceiptTasks = append(s.st.ReceiptTasks, ReceiptTask{BlockNum: r.From, FirstSeen: r.FirstSeen})
+	r.From++
+	if r.From > r.To {
+		s.st.ReceiptRanges = s.st.ReceiptRanges[1:]
+	}
 }
 
 func (s *Store) DueReceiptTasks(now int64, limit int) []ReceiptTask {
@@ -468,10 +561,12 @@ func (s *Store) CompleteReceiptTask(num int64, hash string, failed bool) {
 		}
 		if !failed {
 			s.st.ReceiptTasks = append(s.st.ReceiptTasks[:i], s.st.ReceiptTasks[i+1:]...)
+			s.promoteReceipt()
 		} else {
 			t.Attempts++
 			t.NextAttempt = time.Now().Unix() + int64(backoffFor(t.Attempts).Seconds())
-			s.st.ReceiptTasks[i] = t
+			copy(s.st.ReceiptTasks[i:], s.st.ReceiptTasks[i+1:])
+			s.st.ReceiptTasks[len(s.st.ReceiptTasks)-1] = t
 		}
 		if err := s.saveProgressLocked(); err != nil {
 			s.log.Printf("save receipt task state: %v", err)
@@ -484,6 +579,12 @@ func (s *Store) ReceiptStats() (pending int, oldest int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pending = len(s.st.ReceiptTasks)
+	for _, r := range s.st.ReceiptRanges {
+		pending += int(r.To - r.From + 1)
+		if oldest == 0 || r.FirstSeen < oldest {
+			oldest = r.FirstSeen
+		}
+	}
 	for _, t := range s.st.ReceiptTasks {
 		if oldest == 0 || t.FirstSeen < oldest {
 			oldest = t.FirstSeen
@@ -496,10 +597,11 @@ func (s *Store) saveAlertsLocked() error {
 	s.st.Version = stateVersion
 	s.st.UpdatedAt = time.Now().Unix()
 	raw, err := json.MarshalIndent(alertState{
-		Version:   stateVersion,
-		Notified:  s.st.Notified,
-		Outbox:    s.st.Outbox,
-		UpdatedAt: s.st.UpdatedAt,
+		IncidentSince: s.st.IncidentSince,
+		Version:       stateVersion,
+		Notified:      s.st.Notified,
+		Outbox:        s.st.Outbox,
+		UpdatedAt:     s.st.UpdatedAt,
 	}, "", "  ")
 	if err != nil {
 		return err
@@ -513,6 +615,9 @@ func (s *Store) saveProgressLocked() error {
 		LastBlockNum:     s.st.LastBlockNum,
 		LastBlockHash:    s.st.LastBlockHash,
 		RecentBlocks:     s.st.RecentBlocks,
+		ReceiptRanges:    s.st.ReceiptRanges,
+		Permissions:      s.st.Permissions,
+		HeadTimeMS:       s.st.HeadTimeMS,
 		ReceiptTasks:     s.st.ReceiptTasks,
 		LastScanAt:       s.st.LastScanAt,
 		HeadBlockNum:     s.st.HeadBlockNum,

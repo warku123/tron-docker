@@ -18,6 +18,7 @@ type WatchEntry struct {
 	Address    string
 	MinTRXSun  int64
 	MinUSDTRaw int64
+	Dormant    bool
 }
 
 // Watchlist is a hot-reloadable set of candidate addresses.
@@ -110,7 +111,7 @@ func (w *Watchlist) Entries() []WatchEntry {
 	return out
 }
 
-// parseWatchlistFile reads CSV with the columns address,min_trx,min_usdt.
+// parseWatchlistFile reads CSV with the columns address,min_trx,min_usdt[,dormant].
 // A header row is optional, blank lines are ignored, and lines starting with
 // '#' are comments. Both thresholds are required and are decimal amounts.
 func parseWatchlistFile(path string) ([]WatchEntry, string, error) {
@@ -156,8 +157,18 @@ func parseWatchlistFile(path string) ([]WatchEntry, string, error) {
 		if strings.EqualFold(fields[0], "address") {
 			continue
 		}
-		if len(fields) != 3 {
+		if len(fields) != 3 && len(fields) != 4 {
 			return nil, "", fmt.Errorf("%s:%d: want address,min_trx,min_usdt", path, line)
+		}
+		dormant := false
+		if len(fields) == 4 {
+			switch strings.ToLower(fields[3]) {
+			case "true":
+				dormant = true
+			case "", "false":
+			default:
+				return nil, "", fmt.Errorf("%s:%d: dormant must be true or false", path, line)
+			}
 		}
 		addr := fields[0]
 		if err := ValidateAddress(addr); err != nil {
@@ -177,6 +188,7 @@ func parseWatchlistFile(path string) ([]WatchEntry, string, error) {
 		seen[addr] = struct{}{}
 		entries = append(entries, WatchEntry{
 			Address:    addr,
+			Dormant:    dormant,
 			MinTRXSun:  trxSun,
 			MinUSDTRaw: usdtRaw,
 		})
@@ -187,7 +199,11 @@ func parseWatchlistFile(path string) ([]WatchEntry, string, error) {
 
 	items := make([]string, 0, len(entries))
 	for _, e := range entries {
-		items = append(items, fmt.Sprintf("%s|%d|%d", e.Address, e.MinTRXSun, e.MinUSDTRaw))
+		row := fmt.Sprintf("%s|%d|%d", e.Address, e.MinTRXSun, e.MinUSDTRaw)
+		if e.Dormant {
+			row += "|dormant"
+		}
+		items = append(items, row)
 	}
 	sort.Strings(items)
 	sum := sha256.Sum256([]byte(strings.Join(items, "\n")))
