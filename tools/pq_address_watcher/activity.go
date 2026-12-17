@@ -369,10 +369,6 @@ func formatReceiptGap(num int64, hash string, txids []string, inferred []string,
 	return b.String()
 }
 
-func formatReceiptGapPhone(num int64) string {
-	return fmt.Sprintf("PQ 覆盖告警：区块 %d 的合约回执暂不可用，可能有未核实的名单账户转出，正在补查。", num)
-}
-
 func formatTRX(sun int64) string {
 	return formatDecimal6(sun)
 }

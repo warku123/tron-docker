@@ -22,8 +22,11 @@ dormant-account activity. Alerts go out on newly packed blocks before solidifica
 - Durable outbox with retries. An alert is delivered before its correction, and
   recent alerts are rechecked against the canonical chain.
 - When transaction receipts are unavailable, the block is queued for retry and a
-  coverage-gap alert is sent instead of silently skipping USDT/internal-TRX
-  coverage.
+  coverage-gap note is written to the local log and health output instead of
+  silently skipping USDT/internal-TRX coverage.
+- Webhook messages are limited to account alerts and their fork corrections.
+  Node errors, receipt gaps and recovery notices stay in the local log and are
+  not posted to Slack or the phone hook.
 
 ## Build and Run
 
@@ -131,8 +134,8 @@ receipts must be kept (`storage.transHistory.switch = "on"`, the default).
 
 Internal TRX transfers require `vm.saveInternalTx = true`; enabling it does not
 backfill earlier blocks. USDT and internal-TRX coverage is incomplete on a node
-that cannot provide receipts, and the watcher reports a coverage gap instead of
-claiming the block was clean.
+that cannot provide receipts. The watcher logs a coverage gap and exposes it in
+the health output instead of claiming the block was clean or paging the channel.
 
 ZeroMQ is optional. To enable realtime alerts, configure the FullNode:
 

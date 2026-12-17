@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 )
@@ -44,27 +43,27 @@ func TestRecoveringNodeDoesNotRewind(t *testing.T) {
 	scan.monitor(now.Add(195*time.Second), err)
 	st := store.Snapshot()
 	age, _ := blockAges(st, now.Unix()+195)
-	if age != 249 || len(st.Outbox) != 1 || st.IncidentSince == 0 {
-		t.Fatalf("age=%d, notices=%d", age, len(st.Outbox))
+	if age != 249 || len(st.Outbox) != 0 || st.IncidentSince == 0 {
+		t.Fatalf("age=%d, notices=%d, incident=%d", age, len(st.Outbox), st.IncidentSince)
 	}
 	store = reopenStore(t, store)
 	scan = newTestScanner(t, c, store, &Config{PollIntervalSeconds: 1})
 	c.put(makeChain(88852967, 88852984, "A", "A", nil)...)
 	scanUntilCaughtUp(t, scan)
 	scan.monitor(now.Add(195*time.Second), nil)
-	if n, _ := store.Stats(); n != 1 {
-		t.Fatal("stale lag=0 reported healthy or repeated incident")
+	if n, _ := store.Stats(); n != 0 {
+		t.Fatal("operational incident was queued for webhook delivery")
 	}
 	c.put(makeChain(88852985, 88853049, "A", "A", nil)...)
 	scanUntilCaughtUp(t, scan)
 	scan.monitor(now.Add(195*time.Second), nil)
 	scan.monitor(now.Add(196*time.Second), nil)
 	st = store.Snapshot()
-	if len(st.Outbox) != 2 || st.IncidentSince != 0 || !strings.Contains(st.Outbox[1].Text, "恢复") {
-		t.Fatal("missing or duplicate recovery")
+	if len(st.Outbox) != 0 || st.IncidentSince != 0 {
+		t.Fatalf("recovery should only update local state: outbox=%d incident=%d", len(st.Outbox), st.IncidentSince)
 	}
-	if due := store.Due(now.Unix()+300, 10); len(due) != 1 || due[0].ID != st.Outbox[0].ID {
-		t.Fatal("recovery overtook incident")
+	if due := store.Due(now.Unix()+300, 10); len(due) != 0 {
+		t.Fatal("operational recovery must not enter the webhook queue")
 	}
 }
 
@@ -77,8 +76,8 @@ func TestStaleBlockTimeAtZeroLag(t *testing.T) {
 	scanUntilCaughtUp(t, s)
 	s.monitor(time.UnixMilli(b.TimestampMS()).Add(16*time.Second), nil)
 	st := reopenStore(t, store).Snapshot()
-	if st.LastBlockNum != st.HeadBlockNum || len(st.Outbox) != 1 || !strings.Contains(st.Outbox[0].Text, "过期") {
-		t.Fatal("frozen tip not detected")
+	if st.LastBlockNum != st.HeadBlockNum || len(st.Outbox) != 0 || st.IncidentSince == 0 {
+		t.Fatal("frozen tip not recorded locally without a webhook notice")
 	}
 }
 

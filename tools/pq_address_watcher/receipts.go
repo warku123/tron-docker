@@ -312,7 +312,8 @@ func internalTRXActivities(tx Transaction, info *TransactionInfo, b *Block, wl *
 
 // ReceiptWorker retries blocks whose receipts could not be read during the
 // block scan. It keeps retrying in the background; if a block stays unreadable
-// it emits one coverage-gap alert so silence is never mistaken for no activity.
+// it records a local coverage-gap notice so silence is never mistaken for no
+// activity. These notices are not sent to the webhook.
 type ReceiptWorker struct {
 	cfg     *Config
 	src     ReceiptSource
@@ -423,7 +424,7 @@ func (w *ReceiptWorker) fail(task ReceiptTask, cause error) {
 		w.lastGap = time.Now()
 		txids, inferred := w.gapDetails(task.BlockNum)
 		if err := w.pipe.EnqueueGap(task.BlockNum, task.BlockHash, txids, inferred, cause.Error()); err != nil {
-			w.log.Printf("receipt retry: cannot persist coverage gap for block %d: %v", task.BlockNum, err)
+			w.log.Printf("receipt retry: cannot record coverage gap for block %d: %v", task.BlockNum, err)
 		}
 	}
 	w.store.CompleteReceiptTask(task.BlockNum, task.BlockHash, true)

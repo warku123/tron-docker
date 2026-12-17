@@ -176,9 +176,14 @@ func OpenStore(path string, logger *log.Logger) (*Store, error) {
 		}
 	}
 	// Migrate legacy combined deliveries, preserving event order on both channels.
+	// Operational notices from older versions are not delivered: only account
+	// alerts and their corrections belong in the webhook outbox.
 	old := s.st.Outbox
 	s.st.Outbox = nil
 	for _, p := range old {
+		if p.Kind == "monitor" || p.Kind == KindReceiptGap {
+			continue
+		}
 		s.appendDelivery(p)
 	}
 	s.rebuildKnownLocked()

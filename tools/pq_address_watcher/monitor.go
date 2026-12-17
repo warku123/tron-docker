@@ -61,36 +61,28 @@ func (s *Scanner) monitor(now time.Time, scanErr error) {
 	if reason == "" {
 		text = fmt.Sprintf("PQ 区块扫描已恢复，持续异常 %d 秒，已追至区块 %d。", now.Unix()-st.IncidentSince, st.LastBlockNum)
 	}
-	if err := s.store.queueIncident(now.Unix(), reason != "", text, s.cfg.PhoneAlertURL != ""); err != nil {
-		s.log.Printf("persist monitoring notice: %v", err)
+	if err := s.store.recordIncident(now.Unix(), reason != ""); err != nil {
+		s.log.Printf("persist monitoring incident: %v", err)
 		return
 	}
+	// Operational incidents and recovery notices stay in the local log and the
+	// health state. They are deliberately not posted to Slack or the phone hook.
 	s.log.Print(text)
-	s.pipe.notifier.Kick()
 }
 
-// Keep incident status and its notice in the same atomic file. All notices
-// share an ordering key so a recovery cannot overtake a delayed outage.
-func (s *Store) queueIncident(now int64, open bool, text string, phone bool) error {
+// recordIncident keeps incident status in the durable alert state so the health
+// check can expose it, without creating any webhook notification.
+func (s *Store) recordIncident(now int64, open bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := Pending{ID: newID(), Key: "monitor:" + newID(), EventKey: "monitor", Kind: "monitor", Text: text, CreatedAt: now, NextAttempt: now}
-	if phone {
-		p.PhoneText = text
-	}
-	if s.full(p.PhoneText) {
-		return ErrOutboxFull
-	}
-	before, since := len(s.st.Outbox), s.st.IncidentSince
+	before := s.st.IncidentSince
 	if open {
 		s.st.IncidentSince = now
 	} else {
 		s.st.IncidentSince = 0
 	}
-	s.appendDelivery(p)
 	if err := s.saveAlertsLocked(); err != nil {
-		s.st.Outbox = s.st.Outbox[:before]
-		s.st.IncidentSince = since
+		s.st.IncidentSince = before
 		return err
 	}
 	return nil

@@ -222,3 +222,23 @@ func TestStoreReceiptTasksPersistAcrossReopen(t *testing.T) {
 		t.Fatalf("receipt task not restored: %+v", tasks)
 	}
 }
+
+func TestOpenStoreDropsOperationalNotices(t *testing.T) {
+	s := testStore(t)
+	s.st.Outbox = []Pending{
+		{ID: "monitor-1", Key: "monitor:1", EventKey: "monitor", Kind: "monitor"},
+		{ID: "alert-1", Key: "tx:0:hash", EventKey: "tx:0:hash", Kind: "alert"},
+		{ID: "gap-1", Key: "receipt-gap:1:hash", Kind: KindReceiptGap},
+	}
+	if err := s.saveAlertsLocked(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenStore(s.path, s.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outbox := reopened.Snapshot().Outbox
+	if len(outbox) != 1 || outbox[0].ID != "alert-1" {
+		t.Fatalf("operational notices should be dropped on upgrade: %+v", outbox)
+	}
+}

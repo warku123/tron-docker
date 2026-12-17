@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 )
 
@@ -28,10 +29,24 @@ type Pipeline struct {
 	notifier *Notifier
 	accounts AccountReader
 	log      *log.Logger
+
+	// Coverage gaps are operational diagnostics, not account alerts. They are
+	// logged locally and never enter the webhook outbox. The in-memory set only
+	// suppresses duplicate log lines.
+	gapSeen map[string]struct{}
+	gapMu   sync.Mutex
 }
 
 func NewPipeline(cfg *Config, wl *Watchlist, store *Store, notifier *Notifier, accounts AccountReader, logger *log.Logger) *Pipeline {
-	return &Pipeline{cfg: cfg, wl: wl, store: store, notifier: notifier, accounts: accounts, log: logger}
+	return &Pipeline{
+		cfg:      cfg,
+		wl:       wl,
+		store:    store,
+		notifier: notifier,
+		accounts: accounts,
+		log:      logger,
+		gapSeen:  map[string]struct{}{},
+	}
 }
 
 // Handle returns an error when the alert could not be written to the durable
@@ -78,33 +93,27 @@ func (p *Pipeline) Handle(a Activity) error {
 	return nil
 }
 
-// EnqueueGap reports that a block's contract receipts could not be read. It is
-// persisted through the same outbox as alerts so a restart cannot drop it.
+// EnqueueGap records that a block's contract receipts could not be read.
+// Coverage gaps are not account alerts: they are written to the local log and
+// exposed through the health check, never posted to the webhook. The method
+// keeps its error-returning signature so callers can share the alert path.
 func (p *Pipeline) EnqueueGap(num int64, hash string, txids, inferred []string, reason string) error {
 	return p.EnqueueGapKeyed(fmt.Sprintf("receipt-gap:%d:%s", num, hash), num, hash, txids, inferred, reason)
 }
 
 // EnqueueGapKeyed is EnqueueGap with an explicit dedupe key, used to collapse a
-// sustained backlog into one notice instead of one alert per block.
+// sustained backlog into one local notice instead of one log line per block.
 func (p *Pipeline) EnqueueGapKeyed(key string, num int64, hash string, txids, inferred []string, reason string) error {
-	phoneText := ""
-	if p.cfg.PhoneAlertURL != "" {
-		phoneText = formatReceiptGapPhone(num)
+	p.gapMu.Lock()
+	if _, ok := p.gapSeen[key]; ok {
+		p.gapMu.Unlock()
+		return nil
 	}
-	queued, err := p.store.EnqueueAlert(Activity{
-		Key:       key,
-		BlockNum:  num,
-		BlockHash: hash,
-		Kind:      KindReceiptGap,
-		Source:    "scan",
-	}, formatReceiptGap(num, hash, txids, inferred, reason), phoneText)
-	if err != nil {
-		return fmt.Errorf("persist receipt gap for block %d: %w", num, err)
-	}
-	if queued {
-		p.log.Printf("合约回执缺口已入队: block=%d tx=%d reason=%s", num, len(txids), reason)
-		p.notifier.Kick()
-	}
+	p.gapSeen[key] = struct{}{}
+	p.gapMu.Unlock()
+
+	p.log.Printf("监控覆盖缺口（仅本地日志，不推送 Webhook）:\n%s",
+		formatReceiptGap(num, hash, txids, inferred, reason))
 	return nil
 }
 

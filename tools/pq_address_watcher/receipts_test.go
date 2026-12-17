@@ -158,7 +158,7 @@ func TestUSDTAlertDoesNotClaimApprovalForGenericCaller(t *testing.T) {
 	}
 }
 
-func TestReceiptWorkerEmitsCoverageGapAfterRepeatedFailures(t *testing.T) {
+func TestReceiptWorkerKeepsCoverageGapOutOfWebhook(t *testing.T) {
 	block := makeBlock(80, "A", "A", smartContractCall("tx-call", testHexA, testHexB))
 	chain := newFakeChain()
 	chain.put(block) // no receipts available
@@ -166,7 +166,9 @@ func TestReceiptWorkerEmitsCoverageGapAfterRepeatedFailures(t *testing.T) {
 	cfg := &Config{PollIntervalSeconds: 1, NodeTimeoutSecs: 15, USDTContract: DefaultUSDTContract}
 	store := testStore(t)
 	wl := testWatchlist(t)
-	pipe := receiptTestPipeline(cfg, wl, store)
+	var logs strings.Builder
+	notifier := NewNotifier(cfg, store, log.New(io.Discard, "", 0))
+	pipe := NewPipeline(cfg, wl, store, notifier, nil, log.New(&logs, "", 0))
 	worker := NewReceiptWorker(cfg, chain, wl, store, pipe, log.New(io.Discard, "", 0))
 
 	if err := store.EnqueueReceiptTask(80, block.BlockID); err != nil {
@@ -180,11 +182,11 @@ func TestReceiptWorkerEmitsCoverageGapAfterRepeatedFailures(t *testing.T) {
 	worker.process(context.Background(), task)
 
 	st := store.Snapshot()
-	if len(st.Outbox) != 1 || st.Outbox[0].Kind != "alert" {
-		t.Fatalf("outbox = %+v, want one coverage-gap alert", st.Outbox)
+	if len(st.Outbox) != 0 {
+		t.Fatalf("coverage gap must not enter the webhook outbox: %+v", st.Outbox)
 	}
-	if !strings.Contains(st.Outbox[0].Text, "监控覆盖缺口") {
-		t.Fatalf("unexpected gap text:\n%s", st.Outbox[0].Text)
+	if !strings.Contains(logs.String(), "监控覆盖缺口") {
+		t.Fatalf("coverage gap was not recorded in the local log: %s", logs.String())
 	}
 	if tasks, _ := store.ReceiptStats(); tasks != 1 {
 		t.Fatalf("receipt tasks = %d, want the block to stay queued", tasks)
