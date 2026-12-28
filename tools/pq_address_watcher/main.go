@@ -91,7 +91,7 @@ func runPingWebhook(cfg *Config, wl *Watchlist) int {
 	text := fmt.Sprintf(":test_tube: *仅测试 — pq-address-watcher 连通性检查*\n"+
 		"> 名单: %d 个地址（版本 %s）\n"+
 		"> 节点: %s\n"+
-		"> 报警规则: 每个地址自己的 TRX/USDT 阈值，权限变更、USDT 授权及标记沉睡账户的主动交易\n"+
+		"> 报警规则: 按名单绑定的分类策略或旧版逐地址配置判断\n"+
 		"> 本消息不代表账户活动，仅验证 Webhook 投递。",
 		wl.Len(), wl.Version(), cfg.NodeHTTP)
 

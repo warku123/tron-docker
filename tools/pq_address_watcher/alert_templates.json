@@ -1,0 +1,30 @@
+[
+  {
+    "name": "default",
+    "slack": "{{message}}",
+    "phone": "{{message}}"
+  },
+  {
+    "name": "dormant",
+    "slack": "*【沉睡账户】请优先核实本次操作。*\n{{message}}",
+    "phone": "沉睡账户，请优先核实。{{message}}"
+  },
+  {
+    "name": "low_frequency",
+    "slack": "*【低频账户】请核对近期操作计划。*\n{{message}}",
+    "phone": "低频账户。{{message}}",
+    "phone_events": ["permission_update", "usdt_approval", "trx_transfer", "usdt_transfer"]
+  },
+  {
+    "name": "active",
+    "slack": "*【活跃账户】*\n{{message}}",
+    "phone": "活跃账户。{{message}}",
+    "phone_events": ["permission_update", "usdt_approval"]
+  },
+  {
+    "name": "resource",
+    "slack": "*【资源业务账户】请核对是否为计划内操作。*\n{{message}}",
+    "phone": "资源业务账户。{{message}}",
+    "phone_events": ["permission_update", "usdt_approval"]
+  }
+]

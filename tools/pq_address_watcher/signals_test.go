@@ -67,6 +67,11 @@ func TestDormantActiveFallbackAndApproval(t *testing.T) {
 		if r.Kind == KindApproval && (!strings.Contains(st.Outbox[i].Text, "无限额度") || strings.Contains(st.Outbox[i].Text, "转出金额")) {
 			t.Error("approval misclassified")
 		}
+		// Legacy dormant lists must keep their original title; category alerts
+		// replace the first line separately.
+		if r.Kind == KindActive && !strings.Contains(st.Outbox[i].Text, "沉睡账户主动交易") {
+			t.Error("dormant fallback lost its legacy title")
+		}
 		delete(want, r.TxID)
 	}
 	if len(want) != 0 {

@@ -1,0 +1,189 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func policyWatchlist(t *testing.T, category string) *Watchlist {
+	t.Helper()
+	p := writeTempWatchlist(t, "address,category\n"+testAddrA+","+category+"\n")
+	data, err := os.ReadFile(policyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(p), policyFile), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := LoadWatchlist(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+func TestCategoryPolicyMatrix(t *testing.T) {
+	for _, category := range []string{"A", "B", "C", "D"} {
+		t.Run(category, func(t *testing.T) {
+			w := policyWatchlist(t, category)
+			e, _ := w.Lookup(testAddrA)
+			for _, result := range []string{"SUCCESS", "REVERT", ""} {
+				for _, kind := range []string{KindTRXTransfer, KindUSDTTransfer, KindPermissionUpdate, KindApproval} {
+					for _, amount := range []int64{0, 1, 99999999, 100000000} {
+						a := Activity{Kind: kind, Result: result, AmountSun: amount, AmountUSDT: amount}
+						want := result == "SUCCESS" || category == "A"
+						if kind == KindTRXTransfer || kind == KindUSDTTransfer {
+							want = want && amount > 0 && (category != "C" || amount >= 100000000)
+						}
+						if got := shouldNotify(a, e); got != want {
+							t.Fatalf("%s %s %d: got %v want %v", kind, result, amount, got, want)
+						}
+					}
+				}
+				for _, typ := range []string{"DelegateResourceContract", "UnDelegateResourceContract", "FreezeBalanceContract", "FreezeBalanceV2Contract", "UnfreezeBalanceContract", "UnfreezeBalanceV2Contract", "VoteWitnessContract", "TriggerSmartContract", "CreateSmartContract", "WithdrawBalanceContract"} {
+					if shouldNotify(Activity{Kind: KindActive, ContractType: typ, Result: result}, e) != (category == "A") {
+						t.Fatal(typ, result)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCategoryPipelineFormattingAndCorrection(t *testing.T) {
+	w := policyWatchlist(t, "A")
+	s := testStore(t)
+	p := receiptTestPipeline(&Config{PhoneAlertURL: "http://phone.invalid"}, w, s)
+	a := Activity{Key: "attempt", Owner: testAddrA, Kind: KindUSDTTransfer, AmountUSDT: 158000000, Result: "REVERT"}
+	if err := p.Handle(a); err != nil {
+		t.Fatal(err)
+	}
+	st := reopenStore(t, s).Snapshot()
+	if len(st.Outbox) != 1 {
+		t.Fatalf("category alerts must be Slack only: %+v", st.Outbox)
+	}
+	for _, text := range []string{"A · 沉睡候选账户", "命中规则", "158 USDT", "执行失败，未生效", "核实建议"} {
+		if !strings.Contains(st.Outbox[0].Text, text) {
+			t.Fatal(text, st.Outbox[0].Text)
+		}
+	}
+	c := formatCorrection(st.Notified[0])
+	if !strings.Contains(c, "A · 沉睡候选账户") || !strings.Contains(c, "回滚") || strings.Contains(c, "核实建议") || correctionPhone(p.cfg, st.Notified[0]) != "" {
+		t.Fatal(c)
+	}
+}
+
+func TestCategoryReloadAndValidation(t *testing.T) {
+	w := policyWatchlist(t, "C")
+	path := filepath.Join(filepath.Dir(w.path), policyFile)
+	before := w.Version()
+	data, _ := os.ReadFile(path)
+	for _, bad := range []string{`{}`, `null`, `{"C":null}`, `{"C":{"name":"x","events":{"typo":{"enabled":true,"title":"x"}}}}`, strings.Replace(string(data), `"100"`, `"-1"`, 1), strings.Replace(string(data), `"notify_failed"`, `"notify_faled"`, 1), string(data) + `{}`} {
+		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if changed, err := w.Reload(); err == nil || changed || w.Version() != before {
+			t.Fatalf("accepted invalid policy %s", bad)
+		}
+	}
+	data = []byte(strings.ReplaceAll(string(data), `"100"`, `"200"`))
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := w.Reload(); err != nil || !changed || w.Version() == before {
+		t.Fatal(changed, err)
+	}
+	e, _ := w.Lookup(testAddrA)
+	if shouldNotify(Activity{Kind: KindTRXTransfer, AmountSun: 100000000, Result: "SUCCESS"}, e) {
+		t.Fatal("old threshold still in effect")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := w.Reload(); err == nil || changed {
+		t.Fatal("accepted missing policy file")
+	}
+	if err := os.WriteFile(w.path, []byte("address,category\n"+testAddrA+",missing\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadWatchlist(w.path); err == nil {
+		t.Fatal("accepted unknown category")
+	}
+}
+
+func TestCategoryOwnerOperations(t *testing.T) {
+	w := policyWatchlist(t, "A")
+	e, _ := w.Lookup(testAddrA)
+	for _, typ := range []string{"DelegateResourceContract", "UnDelegateResourceContract", "FreezeBalanceV2Contract", "UnfreezeBalanceV2Contract", "VoteWitnessContract", "WithdrawBalanceContract", "TriggerSmartContract"} {
+		tx := trxTransfer(typ, 0)
+		tx.RawData.Contract[0].Type = typ
+		tx.RawData.Contract[0].Parameter.Value = []byte(fmt.Sprintf(`{"owner_address":"%s","receiver_address":"%s","resource":"ENERGY","balance":123000000}`, testHexA, testHexB))
+		b := makeBlock(1, "A", "A", tx)
+		a, ok := policyOwnerActivity(tx, tx.RawData.Contract[0], 0, b, e, DefaultUSDTContract)
+		if !ok || !shouldNotify(a, e) {
+			t.Fatal(typ, a)
+		}
+		if typ == "DelegateResourceContract" && (a.To != testAddrB || !strings.Contains(a.Note, "123 TRX")) {
+			t.Fatal(a)
+		}
+	}
+	// Closed transfer rules cannot be bypassed by enabling contract calls.
+	e.Policy.Events[KindUSDTTransfer] = EventPolicy{Enabled: false}
+	tx := smartContractCall("disabled", testHexA, testHexB)
+	tx.RawData.Contract[0].Parameter.Value, _ = json.Marshal(callValue{OwnerAddress: testHexA, ContractAddress: testHexB, Data: "a9059cbb" + topicWord(testHexB) + fmt.Sprintf("%064x", 100)})
+	if _, ok := policyOwnerActivity(tx, tx.RawData.Contract[0], 0, makeBlock(1, "A", "A", tx), e, testAddrB); ok {
+		t.Fatal("disabled token event bypassed via contract_call")
+	}
+}
+func TestCategoryScanner(t *testing.T) {
+	for _, category := range []string{"A", "B", "C", "D"} {
+		t.Run(category, func(t *testing.T) {
+			w := policyWatchlist(t, category)
+			chain := newFakeChain()
+			failed := trxTransfer("failed", 200_000_000)
+			failed.Ret[0].ContractRet = "REVERT"
+			delegate := trxTransfer("delegate", 0)
+			delegate.RawData.Contract[0].Type = "DelegateResourceContract"
+			txs := []Transaction{failed, delegate, trxTransfer("dust", 1), trxTransfer("exact", 100_000_000), permissionUpdate("perm"),
+				smartContractCall("small", testHexA, testHexA), smartContractCall("approve", testHexA, testHexA),
+				usdtTransferFromCall("debit", testHexC, testHexA, testHexA, testHexB, 100_000_000),
+				smartContractCall("incoming", testHexB, testHexA)}
+			chain.put(makeBlock(5, "A", "A", txs...))
+			for _, tx := range txs {
+				chain.infos[tx.TxID] = &TransactionInfo{ID: tx.TxID, BlockNumber: 5}
+			}
+			approval := usdtLog(testHexA, testHexB, 1)
+			approval.Topics[0] = usdtApprovalTopic
+			chain.infos["approve"].Log = []Log{approval}
+			chain.infos["small"].Log = []Log{usdtLog(testHexA, testHexB, 99_999_999)}
+			chain.infos["debit"].Log = []Log{usdtLog(testHexA, testHexB, 100_000_000)}
+			chain.infos["incoming"].Log = []Log{usdtLog(testHexB, testHexA, 100_000_000)}
+			store := testStore(t)
+			scanUntilCaughtUp(t, newTestScannerWithWatchlist(t, chain, store, &Config{USDTContract: testAddrA, PhoneAlertURL: "http://phone.invalid"}, w))
+			want := map[string]bool{"exact": true, "perm": true, "approve": true, "debit": true}
+			if category != "C" {
+				want["small"], want["dust"] = true, true
+			}
+			if category == "A" {
+				want["failed"], want["delegate"] = true, true
+			}
+			st := store.Snapshot()
+			if len(st.Outbox) != len(want) {
+				t.Fatalf("got %d messages for %v: %+v", len(st.Outbox), want, st.Notified)
+			}
+			for i, rec := range st.Notified {
+				if !want[rec.TxID] || !strings.Contains(st.Outbox[i].Text, "账户分类: "+category+" · ") {
+					t.Fatal(rec, st.Outbox[i])
+				}
+				delete(want, rec.TxID)
+			}
+			if len(want) != 0 {
+				t.Fatal(want)
+			}
+		})
+	}
+}

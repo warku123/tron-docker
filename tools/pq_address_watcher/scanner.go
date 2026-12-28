@@ -252,12 +252,27 @@ func (s *Scanner) processBlock(ctx context.Context, b *Block) error {
 	// third-party debit never counts as activity by the debited address.
 	if reported != nil {
 		for _, tx := range b.Transactions {
+			if len(tx.RawData.Contract) == 0 {
+				continue
+			}
 			owner, ok := transactionOwner(tx)
 			if !ok || reported[activityRef{tx.TxID, owner}] {
 				continue
 			}
 			entry, ok := s.wl.Lookup(owner)
 			if !ok || !entry.Dormant {
+				continue
+			}
+			if entry.Policy != nil {
+				for ci, c := range tx.RawData.Contract {
+					a, valid := policyOwnerActivity(tx, c, ci, b, entry, s.cfg.USDTContract)
+					if valid {
+						s.markRecheckSeen(a)
+						if err := s.pipe.Handle(a); err != nil {
+							return err
+						}
+					}
+				}
 				continue
 			}
 			a := Activity{
@@ -281,7 +296,9 @@ func (s *Scanner) processBlock(ctx context.Context, b *Block) error {
 func (s *Scanner) report(a Activity, reported map[activityRef]bool) error {
 	s.markRecheckSeen(a)
 	if reported != nil {
-		if entry, ok := s.wl.Lookup(a.Owner); ok && shouldNotify(a, entry) {
+		// A classified event consumes the fallback even when its policy
+		// suppresses it. Legacy dormant lists still report small transfers.
+		if entry, ok := s.wl.Lookup(a.Owner); ok && (entry.Policy != nil || shouldNotify(a, entry)) {
 			reported[activityRef{a.TxID, a.Owner}] = true
 		}
 	}

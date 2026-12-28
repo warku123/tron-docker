@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -34,15 +35,16 @@ type BlockRef struct {
 }
 
 type NotifiedRecord struct {
-	Key        string `json:"key"`
-	TxID       string `json:"tx_id"`
-	BlockNum   int64  `json:"block_num"`
-	BlockHash  string `json:"block_hash"`
-	Owner      string `json:"owner"`
-	Kind       string `json:"kind"`
-	AmountSun  int64  `json:"amount_sun"`
-	NotifiedAt int64  `json:"notified_at"`
-	Corrected  bool   `json:"corrected"`
+	Key        string       `json:"key"`
+	TxID       string       `json:"tx_id"`
+	BlockNum   int64        `json:"block_num"`
+	BlockHash  string       `json:"block_hash"`
+	Owner      string       `json:"owner"`
+	Kind       string       `json:"kind"`
+	AmountSun  int64        `json:"amount_sun"`
+	NotifiedAt int64        `json:"notified_at"`
+	Corrected  bool         `json:"corrected"`
+	Format     *alertFormat `json:"format,omitempty"`
 }
 
 type Pending struct {
@@ -254,7 +256,10 @@ func (s *Store) SetWatchlist(version string, count int) error {
 		return nil
 	}
 	// An address can leave and rejoin the list after unobserved changes.
-	if s.st.WatchlistVersion != version {
+	// Only the suffix changes when operators edit notification templates.
+	oldList, _, _ := strings.Cut(s.st.WatchlistVersion, ".")
+	newList, _, _ := strings.Cut(version, ".")
+	if oldList != newList {
 		s.st.Permissions = nil
 	}
 	s.st.WatchlistVersion = version
@@ -291,6 +296,10 @@ func (s *Store) full(phoneText string) bool {
 // handled, and an error when the alert could not be persisted. On error the
 // in-memory state is rolled back so the block can be rescanned safely.
 func (s *Store) EnqueueAlert(a Activity, text, phoneText string) (bool, error) {
+	return s.enqueueAlert(a, text, phoneText, nil)
+}
+
+func (s *Store) enqueueAlert(a Activity, text, phoneText string, format *alertFormat) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.known[a.Key]; ok {
@@ -308,6 +317,7 @@ func (s *Store) EnqueueAlert(a Activity, text, phoneText string) (bool, error) {
 		Kind:       a.Kind,
 		AmountSun:  a.AmountSun,
 		NotifiedAt: time.Now().Unix(),
+		Format:     format,
 	})
 	before := len(s.st.Outbox)
 	s.appendDelivery(Pending{

@@ -41,6 +41,7 @@ type Activity struct {
 	ApprovalDebit bool
 	Allowance     string
 	Permissions   *permissionSet
+	Operation     string // classified owner operation for category policies
 }
 
 func activityKey(txID string, contractIndex int, blockHash string) string {
@@ -174,6 +175,9 @@ func toBase58(hexAddr string) string {
 // shouldNotify applies the per-address thresholds. Permission updates are
 // always reported, because they can hand control of the account to another key.
 func shouldNotify(a Activity, entry WatchEntry) bool {
+	if entry.Policy != nil {
+		return entry.Policy.matches(a)
+	}
 	switch a.Kind {
 	case KindTRXTransfer:
 		return a.AmountSun >= entry.MinTRXSun
@@ -320,15 +324,24 @@ func formatCorrection(rec NotifiedRecord) string {
 	fmt.Fprintf(&b, "> 交易: <https://tronscan.org/#/transaction/%s|%s>\n", rec.TxID, shortHash(rec.TxID))
 	fmt.Fprintf(&b, "> 原区块: %s\n", addThousands(strconv.FormatInt(rec.BlockNum, 10)))
 	b.WriteString("> 说明: 原区块已被分叉替换，之前的告警不再代表主链状态。\n")
+	if rec.Format != nil {
+		if rec.Format.Correction != "" {
+			return renderTemplate(rec.Format.Correction, b.String(), rec)
+		}
+		return renderTemplate(rec.Format.Slack, b.String(), rec)
+	}
 	return b.String()
 }
 
 func correctionPhone(cfg *Config, rec NotifiedRecord) string {
-	if cfg.PhoneAlertURL == "" {
+	if cfg.PhoneAlertURL == "" || (rec.Format != nil && rec.Format.Phone == "") {
 		return ""
 	}
-	return fmt.Sprintf("PQ 告警更正：交易 %s（原区块 %d）已被分叉回滚。",
-		rec.TxID, rec.BlockNum)
+	text := fmt.Sprintf("PQ 告警更正：交易 %s（原区块 %d）已被分叉回滚。", rec.TxID, rec.BlockNum)
+	if rec.Format != nil {
+		return renderTemplate(rec.Format.Phone, text, rec)
+	}
+	return text
 }
 
 // formatReceiptGap explains that a block's contract receipts could not be read.

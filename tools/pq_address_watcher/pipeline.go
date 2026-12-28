@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 )
@@ -57,38 +58,53 @@ func (p *Pipeline) Handle(a Activity) error {
 		return nil
 	}
 
-	switch a.Kind {
-	case KindTRXTransfer:
-		if a.AmountSun < entry.MinTRXSun {
-			p.log.Printf("已抑制 %s，地址 %s 低于 min_trx=%s，金额=%s，tx=%s block=%d",
-				a.Kind, a.Owner, formatTRX(entry.MinTRXSun), activityAmountText(a), a.TxID, a.BlockNum)
-			return nil
-		}
-	case KindUSDTTransfer:
-		if a.AmountUSDT < entry.MinUSDTRaw {
-			p.log.Printf("已抑制 %s，地址 %s 低于 min_usdt=%s，金额=%s，tx=%s block=%d",
-				a.Kind, a.Owner, formatUSDT(entry.MinUSDTRaw), activityAmountText(a), a.TxID, a.BlockNum)
-			return nil
+	if entry.Policy == nil {
+		switch a.Kind {
+		case KindTRXTransfer:
+			if a.AmountSun < entry.MinTRXSun {
+				p.log.Printf("已抑制 %s，地址 %s 低于 min_trx=%s，金额=%s，tx=%s block=%d",
+					a.Kind, a.Owner, formatTRX(entry.MinTRXSun), activityAmountText(a), a.TxID, a.BlockNum)
+				return nil
+			}
+		case KindUSDTTransfer:
+			if a.AmountUSDT < entry.MinUSDTRaw {
+				p.log.Printf("已抑制 %s，地址 %s 低于 min_usdt=%s，金额=%s，tx=%s block=%d",
+					a.Kind, a.Owner, formatUSDT(entry.MinUSDTRaw), activityAmountText(a), a.TxID, a.BlockNum)
+				return nil
+			}
 		}
 	}
 	if !shouldNotify(a, entry) {
 		return nil
 	}
 
-	snapshot := p.snapshot(a)
+	tmpl := entry.Template
+	format := &alertFormat{Slack: tmpl.Slack}
+	rec := NotifiedRecord{Owner: a.Owner, TxID: a.TxID, Kind: a.Kind, BlockNum: a.BlockNum}
+	body := formatAlert(a, p.snapshot(a))
+	label := tmpl.Name
 	phoneText := ""
-	if p.cfg.PhoneAlertURL != "" {
-		phoneText = phoneAlertText(a)
+	if p.cfg.PhoneAlertURL != "" && entry.Policy == nil && tmpl.callFor(a.Kind) {
+		format.Phone = tmpl.Phone
+		phoneText = renderTemplate(format.Phone, phoneAlertText(a), rec)
 	}
-	queued, err := p.store.EnqueueAlert(a, formatAlert(a, snapshot), phoneText)
+	if entry.Policy != nil {
+		format = policyFormat(a, entry)
+		label = entry.Category + "/" + policyEvent(a)
+		// The category title replaces the generic first line. Keep the
+		// operation details, permission diff and transaction facts below it.
+		_, body, _ = strings.Cut(body, "\n")
+	}
+	text := renderTemplate(format.Slack, body, rec)
+	queued, err := p.store.enqueueAlert(a, text, phoneText, format)
 	if err != nil {
 		return fmt.Errorf("persist alert for tx %s: %w", a.TxID, err)
 	}
 	if !queued {
 		return nil
 	}
-	p.log.Printf("告警已入队: %s，地址 %s，金额=%s，tx=%s block=%d source=%s",
-		a.Kind, a.Owner, activityAmountText(a), a.TxID, a.BlockNum, a.Source)
+	p.log.Printf("告警已入队: %s，地址 %s，金额=%s，tx=%s block=%d source=%s template=%s",
+		a.Kind, a.Owner, activityAmountText(a), a.TxID, a.BlockNum, a.Source, label)
 	p.notifier.Kick()
 	return nil
 }

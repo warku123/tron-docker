@@ -6,9 +6,9 @@ dormant-account activity. Alerts go out on newly packed blocks before solidifica
 
 ## Features
 
-- Per-address thresholds in a hot-reloaded CSV (`min_trx`, `min_usdt`). `0`
-  alerts on any outgoing transfer. Permission changes and USDT approvals
-  bypass both thresholds.
+- A hot-reloaded CSV assigns each address to a category. Each category defines
+  per-event Slack messages, transfer thresholds and failure handling. Legacy
+  lists with per-address thresholds remain supported.
 - TRX transfers, including TRX attached to a contract call and internal TRX
   transfers when the node stores them.
 - USDT `Transfer` logs matched on the log sender, so a third-party
@@ -16,7 +16,7 @@ dormant-account activity. Alerts go out on newly packed blocks before solidifica
   account did not initiate the transaction.
 - Realtime ZeroMQ `transactionTrigger` for TRX transfers. The block scanner is the
   authoritative path and works with ZeroMQ disabled.
-- Failed TRX transfers and direct USDT `transfer` or `transferFrom` calls
+- When enabled, failed TRX transfers and direct USDT `transfer` or `transferFrom` calls
   with a known failure result are labelled as attempts. Amount thresholds
   still apply. A reverted indirect call may leave no observable token movement.
 - Durable outbox with retries. An alert is delivered before its correction, and
@@ -34,8 +34,8 @@ Native run (Go 1.25+):
 
 ```shell
 cp config.example.json config.json
-cp watchlist.example.csv watchlist.csv
-# edit config.json and watchlist.csv
+cp watchlist.categories.example.csv watchlist.csv
+# replace the sample addresses and edit config.json and monitoring_policies.json
 
 go run . -config config.json -watchlist watchlist.csv
 ```
@@ -75,12 +75,53 @@ docker compose run --rm --entrypoint sh pq-address-watcher \
 
 ## Watchlist
 
-`watchlist.csv` accepts the original three columns and an optional fourth flag.
+Use the `address,category` header and keep [monitoring_policies.json](monitoring_policies.json)
+beside the CSV. Assign categories manually. A transaction never changes the
+account's category. Replace both illustrative addresses before starting.
+
+```csv
+address,category
+TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,A
+T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,C
+```
+
+| Category | TRX / USDT per movement | Other owner operations | Failed transactions |
+|---|---|---|---|
+| A · 沉睡候选 | Any positive amount | All, including contract calls | Report |
+| B · 低频观察 | Any positive amount | Off | Skip |
+| C · 近期活跃 | ≥ 100 TRX or ≥ 100 USDT | Off | Skip |
+| D · 资源委托活跃 | Any positive amount | Off, including delegation | Skip |
+
+All four presets monitor permission updates and USDT approvals regardless of
+amount. B/C/D require `SUCCESS`; A labels missing results as unverified.
+Category alerts and corrections use Slack only, even with a phone URL set.
+Passive deposits alone never trigger alerts. Actual debits use the sender's
+category, including third-party USDT debits.
+
+Each category sets `name`, optional `description`, `notify_failed` and `events`.
+An omitted event is off. Set `enabled`, a single-line `title` and optional
+`notice` per event. `trx_transfer` and `usdt_transfer` require `min_amount`
+as a decimal string (up to six fractional digits). Other keys are
+`permission_update`, `usdt_approval`, `delegate_resource`, `undelegate_resource`,
+`stake`, `unstake`, `vote`, `contract_call` and `other_transactions`.
+The watcher adds the category, matched rule, transaction facts and result.
+Specific events take precedence over a generic owner notice. If receipts are
+delayed, a generic contract alert can precede a later detailed movement alert.
+
+Edit the policy file before assigning a new category in the CSV. Both reload
+together. Unknown categories or malformed rules leave the last valid rules
+running and fail startup if still present on restart. Retries and corrections
+retain the original context. Category mode needs no `alert_templates.json`.
+
+### Legacy watchlists
+
+`watchlist.csv` accepts the original three columns, an optional `dormant`
+flag and an optional `template` name.
 
 ```text
-address,min_trx,min_usdt,dormant
-TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,100,1000,true
-T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,100000,1000000,false
+address,min_trx,min_usdt,dormant,template
+TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,100,1000,true,dormant
+T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,100000,1000000,false,resource
 ```
 
 - `address` — base58 TRON address.
@@ -93,8 +134,61 @@ T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,100000,1000000,false
   precedence. A delayed receipt can add a more specific alert later.
   Passive deposits and third-party debits do not qualify as active use.
 
-A header row is optional; blank lines and lines starting with `#` are ignored.
-A malformed file keeps the previous list in place and logs the error.
+- `template` — case-sensitive name in `alert_templates.json`. Blank or omitted
+  selects `default`. Choosing a template never changes `dormant` or the thresholds.
+
+To add just one column to a three-column CSV, use this explicit header.
+
+```csv
+address,min_trx,min_usdt,template
+TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,100,1000,low_frequency
+```
+
+Without a header, column four always means `dormant`. Use `,,resource` after
+`min_usdt` to leave the flag blank. Blank lines and `#` comments are ignored.
+
+### Legacy notification templates
+
+Edit [alert_templates.json](alert_templates.json) next to the CSV. Compose
+mounts the whole directory. Each JSON array entry defines one named preset.
+
+```json
+[
+  {
+    "name": "resource",
+    "slack": "*【资源业务账户】*\n{{message}}",
+    "phone": "资源业务账户。{{message}}",
+    "phone_events": ["permission_update", "usdt_approval"]
+  }
+]
+```
+
+| Preset | Slack | Phone when `phone_alert_url` is configured |
+|---|---|---|
+| `default` | Original message | All matched events |
+| `dormant` | Priority review | All matched events |
+| `low_frequency` | Check planned operations | Transfers, permissions and approvals |
+| `active` | Active account label | Permissions and approvals |
+| `resource` | Check planned resource operations | Permissions and approvals |
+
+- `name` must be unique and use letters A–Z, a–z, digits, `_` or `-`.
+- `slack` is required. `phone` defaults to `{{message}}`. Each pattern must
+  include `{{message}}` exactly once to retain the original details and failure
+  warnings. Other placeholders are `{{address}}`, `{{txid}}`, `{{block}}` and
+  `{{kind}}`. Braces are reserved for placeholders. Values are inserted once.
+- `phone_events` accepts `trx_transfer`, `usdt_transfer`, `permission_update`,
+  `usdt_approval` and `active` (the dormant flag's fallback event). Omit the list
+  for all matches or use `[]` for Slack only. Approvals include revocations.
+  Templates use the global destinations and cannot enable a disabled phone hook.
+  Slack receives all matched alerts.
+- The watcher validates and reloads the CSV and templates together. Add a new
+  template before referring to it in the CSV. An invalid edit keeps the last
+  valid pair and logs the error. At startup an unknown name or invalid file
+  stops loading. Older deployments without the JSON file have the built-in
+  `default` preset. A template-only edit preserves permission snapshots.
+- Edits affect new alerts. Retries keep the queued text. Fork corrections reuse
+  the original formats and phone selection while the phone hook remains enabled.
+  Reloading alone sends no notifications.
 
 ## Alerts
 
@@ -114,8 +208,7 @@ A malformed file keeps the previous list in place and logs the error.
 - When another address initiated the transfer, the alert adds `交易发起方`. It
   says a historical approval was used only when the calldata is a direct USDT
   `transferFrom`; otherwise it asks the operator to verify.
-- A failed transaction keeps the alert but is labelled as an attempt that did not
-  take effect.
+- When failure alerts are enabled, the message identifies an unsuccessful attempt.
 - An `Approval` log reports the owner's spender and allowance, including zero
   (revocation) and maximum uint256 (unlimited). It does not imply a transfer.
 - Permission alerts compare Owner, Witness and Active thresholds, keys, weights
@@ -200,8 +293,8 @@ Slack's plain `ok` is accepted. Verify paging at the receiver.
 
 ## Upgrade and rollback
 
-Stop the old container and back up the data volume, configuration and CSV
-together. Keep the same volume when starting this build. It reads version 2
+Stop the old container and back up the data volume, configuration, CSV
+and the policy or template files together. Keep the same volume when starting this build. It reads version 2
 state, separates combined pending deliveries and writes version 3 state.
 Before rolling back, drain pending deliveries and receipt retries if possible.
 Stop the watcher and restore the pre-upgrade volume and CSV with the previous
