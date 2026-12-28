@@ -1,5 +1,5 @@
 {
-  "A": {
+  "沉睡候选账户": {
     "name": "沉睡候选账户",
     "description": "人工划入的沉睡候选，监控全部主动交易及实际资金转出，不自动降档",
     "notify_failed": true,
@@ -17,7 +17,7 @@
       "other_transactions": {"enabled": true}
     }
   },
-  "B": {
+  "低频观察账户": {
     "name": "低频观察账户",
     "description": "关注成功的资金转出、账户权限及 USDT 授权变更",
     "notify_failed": false,
@@ -28,7 +28,7 @@
       "usdt_approval": {"enabled": true}
     }
   },
-  "C": {
+  "近期活跃账户": {
     "name": "近期活跃账户",
     "description": "按币种过滤成功的小额转出，持续关注权限与授权",
     "notify_failed": false,
@@ -39,7 +39,7 @@
       "usdt_approval": {"enabled": true}
     }
   },
-  "D": {
+  "资源委托活跃账户": {
     "name": "资源委托活跃账户",
     "description": "委托与取消委托不单独提醒，关注成功的资金转出及权限授权",
     "notify_failed": false,

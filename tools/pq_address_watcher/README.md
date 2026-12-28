@@ -78,30 +78,31 @@ docker compose run --rm --entrypoint sh pq-address-watcher \
 
 Use the `address,type,dormant` header and keep
 [monitoring_policies.json](monitoring_policies.json) beside the CSV. `type` is
-the policy key (A, B, C or D), and selects that type's monitoring behavior from
+the policy key (for example `沉睡候选账户` or `近期活跃账户`), and selects that type's monitoring behavior from
 the JSON file. Types are assigned manually: an account's transactions never
 move it to another type. Replace the illustrative addresses in
 [watchlist.categories.example.csv](watchlist.categories.example.csv).
 
-`dormant` is `true` or `false` and sets the address label: `true` means
-`沉睡候选地址`, while `false` means `老板地址`. It does not override the
-selected type's event switches, thresholds or failure handling. Monitoring
-behavior is defined only by the selected type in `monitoring_policies.json`.
+`dormant` is a free-form one-line address label, such as `沉睡候选地址` or
+`老板地址`. Further labels can be added without changing monitoring rules. It
+does not override the selected type's event switches, thresholds or failure
+handling. Monitoring behavior is defined only by the selected type in
+`monitoring_policies.json`.
 
 ```csv
 address,type,dormant
-TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,C,false
-T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,A,true
+TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,近期活跃账户,老板地址
+T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,沉睡候选账户,沉睡候选地址
 ```
 
 The preset categories in `monitoring_policies.json`:
 
-| Category | TRX / USDT per movement | Other owner operations | Failed transactions |
+| Type | TRX / USDT per movement | Other owner operations | Failed transactions |
 |---|---|---|---|
-| A · 沉睡候选 | Any positive amount | All, including contract calls | Report |
-| B · 低频观察 | Any positive amount | Off | Skip |
-| C · 近期活跃 | >= 100 TRX or >= 100 USDT | Off | Skip |
-| D · 资源委托活跃 | Any positive amount | Off, including delegation | Skip |
+| 沉睡候选账户 | Any positive amount | All, including contract calls | Report |
+| 低频观察账户 | Any positive amount | Off | Skip |
+| 近期活跃账户 | >= 100 TRX or >= 100 USDT | Off | Skip |
+| 资源委托活跃账户 | Any positive amount | Off, including delegation | Skip |
 
 All four monitor permission updates and USDT approvals regardless of amount.
 B/C/D require `SUCCESS`; A labels missing results as unverified. Passive deposits
@@ -126,7 +127,7 @@ lines derived from configuration:
 ```text
 ⚠️ *【老板地址】USDT 转出（已打包，未固化）*
 > 地址标签: 老板地址
-> 账户分类: C · 近期活跃账户
+> 账户分类: 近期活跃账户
 > 告警类型: USDT 转出
 > 命中规则: 单笔 USDT 转出 ≥ 100 USDT
 > 地址: `T...`

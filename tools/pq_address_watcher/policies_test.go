@@ -11,7 +11,11 @@ import (
 
 func policyWatchlist(t *testing.T, category string) *Watchlist {
 	t.Helper()
-	p := writeTempWatchlist(t, "address,category\n"+testAddrA+","+category+"\n")
+	types := map[string]string{"A": policyTypeDormant, "B": policyTypeLowFrequency, "C": policyTypeRecentlyActive, "D": policyTypeResourceActive}
+	if policyType, ok := types[category]; ok {
+		category = policyType
+	}
+	p := writeTempWatchlist(t, "address,type,dormant\n"+testAddrA+","+category+",测试地址\n")
 	data, err := os.ReadFile(policyFile)
 	if err != nil {
 		t.Fatal(err)
@@ -27,7 +31,7 @@ func policyWatchlist(t *testing.T, category string) *Watchlist {
 }
 
 func TestCategoryPolicyMatrix(t *testing.T) {
-	for _, category := range []string{"A", "B", "C", "D"} {
+	for _, category := range []string{policyTypeDormant, policyTypeLowFrequency, policyTypeRecentlyActive, policyTypeResourceActive} {
 		t.Run(category, func(t *testing.T) {
 			w := policyWatchlist(t, category)
 			e, _ := w.Lookup(testAddrA)
@@ -35,9 +39,9 @@ func TestCategoryPolicyMatrix(t *testing.T) {
 				for _, kind := range []string{KindTRXTransfer, KindUSDTTransfer, KindPermissionUpdate, KindApproval} {
 					for _, amount := range []int64{0, 1, 99999999, 100000000} {
 						a := Activity{Kind: kind, Result: result, AmountSun: amount, AmountUSDT: amount}
-						want := result == "SUCCESS" || category == "A"
+						want := result == "SUCCESS" || category == policyTypeDormant
 						if kind == KindTRXTransfer || kind == KindUSDTTransfer {
-							want = want && amount > 0 && (category != "C" || amount >= 100000000)
+							want = want && amount > 0 && (category != policyTypeRecentlyActive || amount >= 100000000)
 						}
 						if got := shouldNotify(a, e); got != want {
 							t.Fatalf("%s %s %d: got %v want %v", kind, result, amount, got, want)
@@ -45,7 +49,7 @@ func TestCategoryPolicyMatrix(t *testing.T) {
 					}
 				}
 				for _, typ := range []string{"DelegateResourceContract", "UnDelegateResourceContract", "FreezeBalanceContract", "FreezeBalanceV2Contract", "UnfreezeBalanceContract", "UnfreezeBalanceV2Contract", "VoteWitnessContract", "TriggerSmartContract", "CreateSmartContract", "WithdrawBalanceContract"} {
-					if shouldNotify(Activity{Kind: KindActive, ContractType: typ, Result: result}, e) != (category == "A") {
+					if shouldNotify(Activity{Kind: KindActive, ContractType: typ, Result: result}, e) != (category == policyTypeDormant) {
 						t.Fatal(typ, result)
 					}
 				}
@@ -56,19 +60,19 @@ func TestCategoryPolicyMatrix(t *testing.T) {
 
 func TestAddressTypeDormantSchema(t *testing.T) {
 	w := loadWatchlistWithRows(t, "address,type,dormant\n"+
-		testAddrA+",A,true\n"+testAddrB+",C,false\n")
+		testAddrA+","+policyTypeDormant+",沉睡候选地址\n"+testAddrB+","+policyTypeRecentlyActive+",老板地址\n")
 	a, ok := w.Lookup(testAddrA)
-	if !ok || a.Category != "A" || a.Label != "沉睡候选地址" || a.Dormant || !a.Policy.Events["other_transactions"].Enabled {
+	if !ok || a.Category != policyTypeDormant || a.Label != "沉睡候选地址" || !a.Dormant || !a.Policy.Events["other_transactions"].Enabled {
 		t.Fatalf("unexpected dormant candidate entry: %+v", a)
 	}
 	b, ok := w.Lookup(testAddrB)
-	if !ok || b.Category != "C" || b.Label != "老板地址" || b.Dormant || b.Policy.Events[KindTRXTransfer].minimum != 100_000_000 {
+	if !ok || b.Category != policyTypeRecentlyActive || b.Label != "老板地址" || b.Dormant || b.Policy.Events[KindTRXTransfer].minimum != 100_000_000 {
 		t.Fatalf("unexpected owner entry: %+v", b)
 	}
 	for _, bad := range []string{
-		"address,type,dormant\n" + testAddrA + ",A,maybe\n",
-		"address,type,label\n" + testAddrA + ",A,true\n",
-		"address,type,dormant\n" + testAddrA + ",missing,false\n",
+		"address,type,dormant\n" + testAddrA + "," + policyTypeDormant + ",\n",
+		"address,type,label\n" + testAddrA + "," + policyTypeDormant + ",标签\n",
+		"address,type,dormant\n" + testAddrA + ",missing,标签\n",
 	} {
 		p := writeTempWatchlist(t, bad)
 		copyPoliciesForTest(t, p)
@@ -79,7 +83,7 @@ func TestAddressTypeDormantSchema(t *testing.T) {
 }
 
 func TestCategoryPipelineFormattingAndCorrection(t *testing.T) {
-	w := policyWatchlist(t, "A")
+	w := policyWatchlist(t, policyTypeDormant)
 	s := testStore(t)
 	p := receiptTestPipeline(&Config{PhoneAlertURL: "http://phone.invalid"}, w, s)
 	a := Activity{Key: "attempt", Owner: testAddrA, Kind: KindUSDTTransfer, AmountUSDT: 158000000, Result: "REVERT"}
@@ -90,23 +94,23 @@ func TestCategoryPipelineFormattingAndCorrection(t *testing.T) {
 	if len(st.Outbox) != 1 {
 		t.Fatalf("category alerts must be Slack only: %+v", st.Outbox)
 	}
-	for _, text := range []string{"【普通监控地址】USDT 转出尝试（执行失败，未生效）", "地址标签: 普通监控地址", "账户分类: A · 沉睡候选账户", "告警类型: USDT 转出", "命中规则", "158 USDT"} {
+	for _, text := range []string{"【测试地址】USDT 转出尝试（执行失败，未生效）", "地址标签: 测试地址", "账户分类: 沉睡候选账户", "告警类型: USDT 转出尝试", "命中规则", "158 USDT"} {
 		if !strings.Contains(st.Outbox[0].Text, text) {
 			t.Fatal(text, st.Outbox[0].Text)
 		}
 	}
 	c := formatCorrection(st.Notified[0])
-	if !strings.Contains(c, "地址标签: 普通监控地址") || !strings.Contains(c, "A · 沉睡候选账户") || !strings.Contains(c, "回滚") || correctionPhone(p.cfg, st.Notified[0]) != "" {
+	if !strings.Contains(c, "地址标签: 测试地址") || !strings.Contains(c, "账户分类: 沉睡候选账户") || !strings.Contains(c, "回滚") || correctionPhone(p.cfg, st.Notified[0]) != "" {
 		t.Fatal(c)
 	}
 }
 
 func TestCategoryReloadAndValidation(t *testing.T) {
-	w := policyWatchlist(t, "C")
+	w := policyWatchlist(t, policyTypeRecentlyActive)
 	path := filepath.Join(filepath.Dir(w.path), policyFile)
 	before := w.Version()
 	data, _ := os.ReadFile(path)
-	for _, bad := range []string{`{}`, `null`, `{"C":null}`, `{"C":{"name":"x","events":{"typo":{"enabled":true}}}}`, `{"C":{"name":"x","events":{"trx_transfer":{"enabled":true,"min_amount":"0","title":"自定义标题"}}}}`, strings.Replace(string(data), `"100"`, `"-1"`, 1), strings.Replace(string(data), `"notify_failed"`, `"notify_faled"`, 1), string(data) + `{}`} {
+	for _, bad := range []string{`{}`, `null`, `{"近期活跃账户":null}`, `{"近期活跃账户":{"name":"x","events":{"typo":{"enabled":true}}}}`, `{"近期活跃账户":{"name":"x","events":{"trx_transfer":{"enabled":true,"min_amount":"0","title":"自定义标题"}}}}`, strings.Replace(string(data), `"100"`, `"-1"`, 1), strings.Replace(string(data), `"notify_failed"`, `"notify_faled"`, 1), string(data) + `{}`} {
 		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -131,7 +135,7 @@ func TestCategoryReloadAndValidation(t *testing.T) {
 	if changed, err := w.Reload(); err == nil || changed {
 		t.Fatal("accepted missing policy file")
 	}
-	if err := os.WriteFile(w.path, []byte("address,category\n"+testAddrA+",missing\n"), 0600); err != nil {
+	if err := os.WriteFile(w.path, []byte("address,type,dormant\n"+testAddrA+",不存在的类型,标签\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadWatchlist(w.path); err == nil {
@@ -140,7 +144,7 @@ func TestCategoryReloadAndValidation(t *testing.T) {
 }
 
 func TestCategoryOwnerOperations(t *testing.T) {
-	w := policyWatchlist(t, "A")
+	w := policyWatchlist(t, policyTypeDormant)
 	e, _ := w.Lookup(testAddrA)
 	for _, typ := range []string{"DelegateResourceContract", "UnDelegateResourceContract", "FreezeBalanceV2Contract", "UnfreezeBalanceV2Contract", "VoteWitnessContract", "WithdrawBalanceContract", "TriggerSmartContract"} {
 		tx := trxTransfer(typ, 0)
@@ -164,7 +168,7 @@ func TestCategoryOwnerOperations(t *testing.T) {
 	}
 }
 func TestCategoryLabels(t *testing.T) {
-	p := writeTempWatchlist(t, "address,category,label\n"+testAddrA+",C,老板地址\n"+testAddrB+",B,\n")
+	p := writeTempWatchlist(t, "address,type,dormant\n"+testAddrA+","+policyTypeRecentlyActive+",老板地址\n"+testAddrB+","+policyTypeLowFrequency+",普通监控地址\n")
 	data, err := os.ReadFile(policyFile)
 	if err != nil {
 		t.Fatal(err)
@@ -187,7 +191,7 @@ func TestCategoryLabels(t *testing.T) {
 	}
 	out := s.Snapshot().Outbox
 	if len(out) != 2 || !strings.Contains(out[0].Text, "【老板地址】USDT 转出（已打包，未固化）") || !strings.Contains(out[0].Text, "地址标签: 老板地址") ||
-		!strings.Contains(out[0].Text, "账户分类: C · 近期活跃账户") || !strings.Contains(out[1].Text, "【普通监控地址】USDT 转出") {
+		!strings.Contains(out[0].Text, "账户分类: 近期活跃账户") || !strings.Contains(out[1].Text, "【普通监控地址】USDT 转出") {
 		t.Fatalf("unexpected label output:\n%s\n%s", out[0].Text, out[1].Text)
 	}
 
@@ -195,7 +199,7 @@ func TestCategoryLabels(t *testing.T) {
 	st := testStore(t)
 	_ = st.SetWatchlist(w.Version(), w.Len())
 	oldRuleHash := strings.Split(w.Version(), ".")[0]
-	if err := os.WriteFile(p, []byte("address,category,label\n"+testAddrA+",C,老板紧急核实\n"+testAddrB+",B,原有监控地址\n"), 0o600); err != nil {
+	if err := os.WriteFile(p, []byte("address,type,dormant\n"+testAddrA+","+policyTypeRecentlyActive+",老板紧急核实\n"+testAddrB+","+policyTypeLowFrequency+",原有监控地址\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if changed, err := w.Reload(); err != nil || !changed {
@@ -214,12 +218,12 @@ func TestCategoryLabels(t *testing.T) {
 
 	// Invalid labels and mismatched headers are rejected, keeping last good config.
 	for _, bad := range []string{
-		"address,category,label\n" + testAddrA + ",C\n",
-		"address,category\n" + testAddrA + ",C,老板地址\n",
-		"address,category,tag\n" + testAddrA + ",C,老板地址\n",
-		"address,category,label\n" + testAddrA + ",C,{{message}}\n",
-		"address,category,label\n" + testAddrA + ",C,第一行\n第二行\n",
-		"address,category,label\n" + testAddrA + ",C," + strings.Repeat("老", 33) + "\n",
+		"address,type,dormant\n" + testAddrA + "," + policyTypeRecentlyActive + "\n",
+		"address,type\n" + testAddrA + "," + policyTypeRecentlyActive + ",老板地址\n",
+		"address,type,tag\n" + testAddrA + "," + policyTypeRecentlyActive + ",老板地址\n",
+		"address,type,dormant\n" + testAddrA + "," + policyTypeRecentlyActive + ",{{message}}\n",
+		"address,type,dormant\n" + testAddrA + "," + policyTypeRecentlyActive + ",第一行\n第二行\n",
+		"address,type,dormant\n" + testAddrA + "," + policyTypeRecentlyActive + "," + strings.Repeat("老", 33) + "\n",
 	} {
 		if err := os.WriteFile(p, []byte(bad), 0o600); err != nil {
 			t.Fatal(err)
@@ -235,7 +239,7 @@ func TestCategoryLabels(t *testing.T) {
 
 // Categories decide rules only; the Slack template itself is shared.
 func TestCategoriesShareOneTemplate(t *testing.T) {
-	w := policyWatchlistRows(t, testAddrA+",A,老板地址\n"+testAddrB+",B,老板地址\n")
+	w := policyWatchlistRows(t, testAddrA+","+policyTypeDormant+",老板地址\n"+testAddrB+","+policyTypeLowFrequency+",老板地址\n")
 	s := testStore(t)
 	pipe := receiptTestPipeline(&Config{}, w, s)
 	for _, owner := range []string{testAddrA, testAddrB} {
@@ -248,7 +252,7 @@ func TestCategoriesShareOneTemplate(t *testing.T) {
 	if len(out) != 2 {
 		t.Fatal(len(out))
 	}
-	// Category A and B both use threshold 0; apart from the informational category
+	// These two types both use threshold 0; apart from the informational category
 	// line and the address fact, the two messages must be byte-identical.
 	strip := func(s string) string {
 		var kept []string
@@ -301,7 +305,7 @@ func copyPoliciesForTest(t *testing.T, p string) {
 }
 
 func TestCategoryScanner(t *testing.T) {
-	for _, category := range []string{"A", "B", "C", "D"} {
+	for _, category := range []string{policyTypeDormant, policyTypeLowFrequency, policyTypeRecentlyActive, policyTypeResourceActive} {
 		t.Run(category, func(t *testing.T) {
 			w := policyWatchlist(t, category)
 			chain := newFakeChain()
@@ -326,10 +330,10 @@ func TestCategoryScanner(t *testing.T) {
 			store := testStore(t)
 			scanUntilCaughtUp(t, newTestScannerWithWatchlist(t, chain, store, &Config{USDTContract: testAddrA, PhoneAlertURL: "http://phone.invalid"}, w))
 			want := map[string]bool{"exact": true, "perm": true, "approve": true, "debit": true}
-			if category != "C" {
+			if category != policyTypeRecentlyActive {
 				want["small"], want["dust"] = true, true
 			}
-			if category == "A" {
+			if category == policyTypeDormant {
 				want["failed"], want["delegate"] = true, true
 			}
 			st := store.Snapshot()
@@ -337,7 +341,7 @@ func TestCategoryScanner(t *testing.T) {
 				t.Fatalf("got %d messages for %v: %+v", len(st.Outbox), want, st.Notified)
 			}
 			for i, rec := range st.Notified {
-				if !want[rec.TxID] || !strings.Contains(st.Outbox[i].Text, "账户分类: "+category+" · ") {
+				if !want[rec.TxID] || !strings.Contains(st.Outbox[i].Text, "账户分类: "+category) {
 					t.Fatal(rec, st.Outbox[i])
 				}
 				delete(want, rec.TxID)

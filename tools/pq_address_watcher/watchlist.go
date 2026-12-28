@@ -122,7 +122,8 @@ func (w *Watchlist) Entries() []WatchEntry {
 }
 
 // Three formats are accepted:
-//   - address,type,dormant (header required; type selects monitoring_policies.json)
+//   - address,type,dormant (header required; type selects monitoring_policies.json,
+//     dormant is a free-form alert label)
 //   - address,category[,label] (older category-list format)
 //   - address,min_trx,min_usdt[,dormant] (legacy; header optional)
 func parseWatchlist(path string, data []byte, policies map[string]*MonitoringPolicy) ([]WatchEntry, string, error) {
@@ -187,16 +188,12 @@ func parseWatchlist(path string, data []byte, policies map[string]*MonitoringPol
 			label := defaultLabel
 			dormant := false
 			if typeDormant {
-				switch strings.ToLower(fields[2]) {
-				case "true":
-					label = "沉睡候选地址"
-				case "false":
-					label = "老板地址"
-				default:
-					return nil, "", fmt.Errorf("%s:%d: dormant must be true or false", path, line)
+				if fields[2] == "" {
+					return nil, "", fmt.Errorf("%s:%d: dormant label must not be empty", path, line)
 				}
+				label = fields[2]
 			}
-			if categoryLabel && fields[2] != "" {
+			if (categoryLabel || typeDormant) && fields[2] != "" {
 				label = fields[2]
 			}
 			if err := ValidateAddress(addr); err != nil {
@@ -212,7 +209,9 @@ func parseWatchlist(path string, data []byte, policies map[string]*MonitoringPol
 			if p == nil {
 				return nil, "", fmt.Errorf("%s:%d: unknown category %q in %s", path, line, category, policyFile)
 			}
-			if !typeDormant && !categoryLabel {
+			// Dormant fallback is derived from the selected policy. The third
+			// column is only the human-readable label in type/dormant mode.
+			if !categoryLabel {
 				dormant = p.monitorsOwnerOperations()
 			}
 			seen[addr] = struct{}{}

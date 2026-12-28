@@ -1,5 +1,5 @@
 # Example addresses only. type selects behavior from monitoring_policies.json.
-# dormant=true labels a dormant candidate and enables dormant-account fallback.
+# dormant is a free-form alert label and can contain any short one-line text.
 address,type,dormant
-TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,C,false
-T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,A,true
+TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,近期活跃账户,老板地址
+T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,沉睡候选账户,沉睡候选地址

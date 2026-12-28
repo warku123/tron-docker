@@ -6,11 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"strings"
+	"unicode"
 )
 
 const policyFile = "monitoring_policies.json"
+
+const (
+	policyTypeDormant        = "沉睡候选账户"
+	policyTypeLowFrequency   = "低频观察账户"
+	policyTypeRecentlyActive = "近期活跃账户"
+	policyTypeResourceActive = "资源委托活跃账户"
+)
 
 // Monetary amounts are decimal strings in token units, never floating point.
 type EventPolicy struct {
@@ -26,7 +33,17 @@ type MonitoringPolicy struct {
 	Events       map[string]EventPolicy `json:"events"`
 }
 
-var categoryName = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+func validPolicyType(s string) bool {
+	if strings.TrimSpace(s) != s || s == "" || len([]rune(s)) > 32 {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune(`{}"\\`, r) {
+			return false
+		}
+	}
+	return true
+}
 
 var operationNames = map[string]string{
 	KindTRXTransfer: "TRX 转出", KindUSDTTransfer: "USDT 转出",
@@ -50,7 +67,7 @@ func parsePolicies(data []byte) (map[string]*MonitoringPolicy, error) {
 		return nil, errors.New("expected one non-empty category object")
 	}
 	for category, p := range policies {
-		if !categoryName.MatchString(category) || p == nil || strings.TrimSpace(p.Name) == "" || len(p.Events) == 0 {
+		if !validPolicyType(category) || p == nil || strings.TrimSpace(p.Name) == "" || len(p.Events) == 0 {
 			return nil, fmt.Errorf("invalid category %q: require name and events", category)
 		}
 		for kind, e := range p.Events {
@@ -250,8 +267,8 @@ func policyText(a Activity, entry WatchEntry, snap accountSnapshot) (string, str
 	if label == "" {
 		label = defaultLabel
 	}
-	context := fmt.Sprintf("> 地址标签: %s\n> 账户分类: %s · %s\n> 告警类型: %s\n> 命中规则: %s\n",
-		label, entry.Category, entry.Policy.Name, typeName, policyRule(a, entry))
+	context := fmt.Sprintf("> 地址标签: %s\n> 账户分类: %s\n> 告警类型: %s\n> 命中规则: %s\n",
+		label, entry.Policy.Name, typeName, policyRule(a, entry))
 	text := fmt.Sprintf("⚠️ *【%s】%s%s*\n%s%s", label, typeName, status, context, formatFacts(a, snap))
 	return text, context
 }
