@@ -54,6 +54,30 @@ func TestCategoryPolicyMatrix(t *testing.T) {
 	}
 }
 
+func TestAddressTypeDormantSchema(t *testing.T) {
+	w := loadWatchlistWithRows(t, "address,type,dormant\n"+
+		testAddrA+",A,true\n"+testAddrB+",C,false\n")
+	a, ok := w.Lookup(testAddrA)
+	if !ok || a.Category != "A" || a.Label != "沉睡候选地址" || a.Dormant || !a.Policy.Events["other_transactions"].Enabled {
+		t.Fatalf("unexpected dormant candidate entry: %+v", a)
+	}
+	b, ok := w.Lookup(testAddrB)
+	if !ok || b.Category != "C" || b.Label != "老板地址" || b.Dormant || b.Policy.Events[KindTRXTransfer].minimum != 100_000_000 {
+		t.Fatalf("unexpected owner entry: %+v", b)
+	}
+	for _, bad := range []string{
+		"address,type,dormant\n" + testAddrA + ",A,maybe\n",
+		"address,type,label\n" + testAddrA + ",A,true\n",
+		"address,type,dormant\n" + testAddrA + ",missing,false\n",
+	} {
+		p := writeTempWatchlist(t, bad)
+		copyPoliciesForTest(t, p)
+		if _, err := LoadWatchlist(p); err == nil {
+			t.Fatalf("accepted invalid type/dormant list: %q", bad)
+		}
+	}
+}
+
 func TestCategoryPipelineFormattingAndCorrection(t *testing.T) {
 	w := policyWatchlist(t, "A")
 	s := testStore(t)
@@ -246,6 +270,27 @@ func TestCategoriesShareOneTemplate(t *testing.T) {
 func policyWatchlistRows(t *testing.T, rows string) *Watchlist {
 	t.Helper()
 	p := writeTempWatchlist(t, "address,category,label\n"+rows)
+	copyPoliciesForTest(t, p)
+	w, err := LoadWatchlist(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+func loadWatchlistWithRows(t *testing.T, csv string) *Watchlist {
+	t.Helper()
+	p := writeTempWatchlist(t, csv)
+	copyPoliciesForTest(t, p)
+	w, err := LoadWatchlist(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+func copyPoliciesForTest(t *testing.T, p string) {
+	t.Helper()
 	data, err := os.ReadFile(policyFile)
 	if err != nil {
 		t.Fatal(err)
@@ -253,11 +298,6 @@ func policyWatchlistRows(t *testing.T, rows string) *Watchlist {
 	if err := os.WriteFile(filepath.Join(filepath.Dir(p), policyFile), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	w, err := LoadWatchlist(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return w
 }
 
 func TestCategoryScanner(t *testing.T) {

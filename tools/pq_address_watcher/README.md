@@ -6,7 +6,7 @@ dormant-account activity. Alerts go out on newly packed blocks before solidifica
 
 ## Features
 
-- A hot-reloaded CSV assigns each address to a category and an optional label.
+- A hot-reloaded CSV assigns each address a type and dormant flag.
   [monitoring_policies.json](monitoring_policies.json) defines monitoring rules per
   category (switches, thresholds, failure handling). Message wording is fixed
   in code. Legacy lists with per-address thresholds remain supported.
@@ -76,22 +76,22 @@ docker compose run --rm --entrypoint sh pq-address-watcher \
 
 ## Watchlist
 
-Assign each address to a category with the `address,category` header and keep
-[monitoring_policies.json](monitoring_policies.json) beside the CSV. Categories
-are assigned manually: an account's transactions never move it to another
-category. Replace the illustrative addresses in
+Use the `address,type,dormant` header and keep
+[monitoring_policies.json](monitoring_policies.json) beside the CSV. `type` is
+the policy key (A, B, C or D), and selects that type's monitoring behavior from
+the JSON file. Types are assigned manually: an account's transactions never
+move it to another type. Replace the illustrative addresses in
 [watchlist.categories.example.csv](watchlist.categories.example.csv).
 
-`label` is an optional third column (`address,category,label` in the header and
-three columns per row; two columns everywhere without a label header). Use it to
-tell groups apart, for example `老板地址` versus `沉睡候选地址`, without changing
-rules. It must be one line of 1-32 characters without `{`, `}` or newlines; blank
-or omitted means `普通监控地址`.
+`dormant` is `true` or `false` and sets the address label: `true` means
+`沉睡候选地址`, while `false` means `老板地址`. It does not override the
+selected type's event switches, thresholds or failure handling. Monitoring
+behavior is defined only by the selected type in `monitoring_policies.json`.
 
 ```csv
-address,category,label
-TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,C,老板地址
-T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,A,沉睡候选地址
+address,type,dormant
+TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,C,false
+T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,A,true
 ```
 
 The preset categories in `monitoring_policies.json`:
@@ -113,9 +113,9 @@ also require `min_amount` as a decimal string (up to six decimals). Other keys a
 `permission_update`, `usdt_approval`, `delegate_resource`, `undelegate_resource`,
 `stake`, `unstake`, `vote`, `contract_call` and `other_transactions`.
 
-Edit `monitoring_policies.json` before assigning a new category in the CSV; both
-reload together. Invalid edits keep the last valid rules running and are logged.
-Changing rules rebuilds permission baselines; editing only labels does not.
+Edit `monitoring_policies.json` to change a type's monitoring behavior. The CSV
+and JSON reload together. Invalid edits keep the last valid rules running and
+are logged. Changing rules or type assignments rebuilds permission baselines.
 
 ### Message format (fixed in code)
 
@@ -140,10 +140,12 @@ alert type, and queued messages are never rewritten by a reload. Specific events
 take precedence over a generic owner notice. If receipts are delayed, a generic
 contract alert can precede a later detailed movement alert.
 
-### Legacy watchlists
+### Older watchlist formats
 
-`watchlist.csv` accepts `address,min_trx,min_usdt[,dormant]` (header optional).
-A malformed file keeps the previous list and logs the error.
+The older `address,category[,label]` format and the legacy
+`address,min_trx,min_usdt[,dormant]` format remain accepted. New deployments
+should use `address,type,dormant`. A malformed file keeps the previous list and
+logs the error.
 
 ```text
 address,min_trx,min_usdt,dormant

@@ -1,5 +1,5 @@
-# Example addresses only. Classify and label real accounts manually before deployment.
-# The label is shown in the alert; blank or omitted means 普通监控地址.
-address,category,label
-TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,C,老板地址
-T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,A,沉睡候选地址
+# Example addresses only. type selects behavior from monitoring_policies.json.
+# dormant=true labels a dormant candidate and enables dormant-account fallback.
+address,type,dormant
+TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,C,false
+T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,A,true

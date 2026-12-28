@@ -121,8 +121,9 @@ func (w *Watchlist) Entries() []WatchEntry {
 	return out
 }
 
-// Two formats are accepted:
-//   - address,category[,label] (header required for category lists)
+// Three formats are accepted:
+//   - address,type,dormant (header required; type selects monitoring_policies.json)
+//   - address,category[,label] (older category-list format)
 //   - address,min_trx,min_usdt[,dormant] (legacy; header optional)
 func parseWatchlist(path string, data []byte, policies map[string]*MonitoringPolicy) ([]WatchEntry, string, error) {
 	r := csv.NewReader(bytes.NewReader(data))
@@ -135,6 +136,7 @@ func parseWatchlist(path string, data []byte, policies map[string]*MonitoringPol
 		seen          = map[string]struct{}{}
 		categoryMode  bool
 		categoryLabel bool
+		typeDormant   bool
 	)
 	for {
 		record, err := r.Read()
@@ -164,19 +166,36 @@ func parseWatchlist(path string, data []byte, policies map[string]*MonitoringPol
 			if len(entries) > 0 || categoryMode {
 				return nil, "", fmt.Errorf("%s:%d: unexpected watchlist header", path, line)
 			}
-			categoryMode = (len(fields) == 2 || len(fields) == 3) && strings.EqualFold(fields[1], "category")
+			categoryMode = (len(fields) == 2 || len(fields) == 3) &&
+				(strings.EqualFold(fields[1], "category") || strings.EqualFold(fields[1], "type"))
+			typeDormant = categoryMode && len(fields) == 3 &&
+				strings.EqualFold(fields[1], "type") && strings.EqualFold(fields[2], "dormant")
+			if categoryMode && strings.EqualFold(fields[1], "type") && !typeDormant {
+				return nil, "", fmt.Errorf("%s:%d: want address,type,dormant", path, line)
+			}
 			categoryLabel = categoryMode && len(fields) == 3 && strings.EqualFold(fields[2], "label")
-			if categoryMode && len(fields) == 3 && !categoryLabel {
-				return nil, "", fmt.Errorf("%s:%d: want address,category[,label]", path, line)
+			if categoryMode && len(fields) == 3 && !categoryLabel && !typeDormant {
+				return nil, "", fmt.Errorf("%s:%d: want address,type,dormant or address,category,label", path, line)
 			}
 			continue
 		}
 		if categoryMode {
-			if (categoryLabel && len(fields) != 3) || (!categoryLabel && len(fields) != 2) {
-				return nil, "", fmt.Errorf("%s:%d: want address,category[,label] matching the header", path, line)
+			if (categoryLabel && len(fields) != 3) || (!categoryLabel && !typeDormant && len(fields) != 2) || (typeDormant && len(fields) != 3) {
+				return nil, "", fmt.Errorf("%s:%d: row does not match category-list header", path, line)
 			}
 			addr, category := fields[0], fields[1]
 			label := defaultLabel
+			dormant := false
+			if typeDormant {
+				switch strings.ToLower(fields[2]) {
+				case "true":
+					label = "沉睡候选地址"
+				case "false":
+					label = "老板地址"
+				default:
+					return nil, "", fmt.Errorf("%s:%d: dormant must be true or false", path, line)
+				}
+			}
 			if categoryLabel && fields[2] != "" {
 				label = fields[2]
 			}
@@ -193,10 +212,13 @@ func parseWatchlist(path string, data []byte, policies map[string]*MonitoringPol
 			if p == nil {
 				return nil, "", fmt.Errorf("%s:%d: unknown category %q in %s", path, line, category, policyFile)
 			}
+			if !typeDormant && !categoryLabel {
+				dormant = p.monitorsOwnerOperations()
+			}
 			seen[addr] = struct{}{}
-			entries = append(entries, WatchEntry{Address: addr, Category: category, Policy: p, Label: label,
+			entries = append(entries, WatchEntry{Address: addr, Category: category, Policy: p, Label: label, Dormant: dormant,
 				MinTRXSun: p.Events[KindTRXTransfer].minimum, MinUSDTRaw: p.Events[KindUSDTTransfer].minimum,
-				Dormant: p.monitorsOwnerOperations()})
+			})
 			continue
 		}
 		if len(fields) < 3 || len(fields) > 4 {
