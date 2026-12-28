@@ -14,7 +14,6 @@ const policyFile = "monitoring_policies.json"
 
 const (
 	policyTypeDormant        = "沉睡候选账户"
-	policyTypeLowFrequency   = "低频观察账户"
 	policyTypeRecentlyActive = "近期活跃账户"
 	policyTypeResourceActive = "资源委托活跃账户"
 )

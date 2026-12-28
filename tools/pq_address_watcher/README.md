@@ -100,7 +100,6 @@ The preset categories in `monitoring_policies.json`:
 | Type | TRX / USDT per movement | Other owner operations | Failed transactions |
 |---|---|---|---|
 | 沉睡候选账户 | Any positive amount | All, including contract calls | Report |
-| 低频观察账户 | Any positive amount | Off | Skip |
 | 近期活跃账户 | >= 100 TRX or >= 100 USDT | Off | Skip |
 | 资源委托活跃账户 | Any positive amount | Off, including delegation | Skip |
 

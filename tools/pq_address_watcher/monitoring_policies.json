@@ -17,17 +17,6 @@
       "other_transactions": {"enabled": true}
     }
   },
-  "低频观察账户": {
-    "name": "低频观察账户",
-    "description": "关注成功的资金转出、账户权限及 USDT 授权变更",
-    "notify_failed": false,
-    "events": {
-      "trx_transfer": {"enabled": true, "min_amount": "0"},
-      "usdt_transfer": {"enabled": true, "min_amount": "0"},
-      "permission_update": {"enabled": true},
-      "usdt_approval": {"enabled": true}
-    }
-  },
   "近期活跃账户": {
     "name": "近期活跃账户",
     "description": "按币种过滤成功的小额转出，持续关注权限与授权",

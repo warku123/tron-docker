@@ -11,7 +11,7 @@ import (
 
 func policyWatchlist(t *testing.T, category string) *Watchlist {
 	t.Helper()
-	types := map[string]string{"A": policyTypeDormant, "B": policyTypeLowFrequency, "C": policyTypeRecentlyActive, "D": policyTypeResourceActive}
+	types := map[string]string{"A": policyTypeDormant, "B": policyTypeRecentlyActive, "C": policyTypeRecentlyActive, "D": policyTypeResourceActive}
 	if policyType, ok := types[category]; ok {
 		category = policyType
 	}
@@ -31,7 +31,7 @@ func policyWatchlist(t *testing.T, category string) *Watchlist {
 }
 
 func TestCategoryPolicyMatrix(t *testing.T) {
-	for _, category := range []string{policyTypeDormant, policyTypeLowFrequency, policyTypeRecentlyActive, policyTypeResourceActive} {
+	for _, category := range []string{policyTypeDormant, policyTypeRecentlyActive, policyTypeResourceActive} {
 		t.Run(category, func(t *testing.T) {
 			w := policyWatchlist(t, category)
 			e, _ := w.Lookup(testAddrA)
@@ -168,7 +168,7 @@ func TestCategoryOwnerOperations(t *testing.T) {
 	}
 }
 func TestCategoryLabels(t *testing.T) {
-	p := writeTempWatchlist(t, "address,type,dormant\n"+testAddrA+","+policyTypeRecentlyActive+",老板地址\n"+testAddrB+","+policyTypeLowFrequency+",普通监控地址\n")
+	p := writeTempWatchlist(t, "address,type,dormant\n"+testAddrA+","+policyTypeRecentlyActive+",老板地址\n"+testAddrB+","+policyTypeRecentlyActive+",普通监控地址\n")
 	data, err := os.ReadFile(policyFile)
 	if err != nil {
 		t.Fatal(err)
@@ -199,7 +199,7 @@ func TestCategoryLabels(t *testing.T) {
 	st := testStore(t)
 	_ = st.SetWatchlist(w.Version(), w.Len())
 	oldRuleHash := strings.Split(w.Version(), ".")[0]
-	if err := os.WriteFile(p, []byte("address,type,dormant\n"+testAddrA+","+policyTypeRecentlyActive+",老板紧急核实\n"+testAddrB+","+policyTypeLowFrequency+",原有监控地址\n"), 0o600); err != nil {
+	if err := os.WriteFile(p, []byte("address,type,dormant\n"+testAddrA+","+policyTypeRecentlyActive+",老板紧急核实\n"+testAddrB+","+policyTypeRecentlyActive+",原有监控地址\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if changed, err := w.Reload(); err != nil || !changed {
@@ -239,11 +239,11 @@ func TestCategoryLabels(t *testing.T) {
 
 // Categories decide rules only; the Slack template itself is shared.
 func TestCategoriesShareOneTemplate(t *testing.T) {
-	w := policyWatchlistRows(t, testAddrA+","+policyTypeDormant+",老板地址\n"+testAddrB+","+policyTypeLowFrequency+",老板地址\n")
+	w := policyWatchlistRows(t, testAddrA+","+policyTypeRecentlyActive+",老板地址\n"+testAddrB+","+policyTypeRecentlyActive+",老板地址\n")
 	s := testStore(t)
 	pipe := receiptTestPipeline(&Config{}, w, s)
 	for _, owner := range []string{testAddrA, testAddrB} {
-		a := Activity{Key: owner, TxID: "same-tx", Owner: owner, Kind: KindTRXTransfer, AmountSun: 500, Result: "SUCCESS", BlockNum: 42}
+		a := Activity{Key: owner, TxID: "same-tx", Owner: owner, Kind: KindTRXTransfer, AmountSun: 100_000_000, Result: "SUCCESS", BlockNum: 42}
 		if err := pipe.Handle(a); err != nil {
 			t.Fatal(err)
 		}
@@ -305,7 +305,7 @@ func copyPoliciesForTest(t *testing.T, p string) {
 }
 
 func TestCategoryScanner(t *testing.T) {
-	for _, category := range []string{policyTypeDormant, policyTypeLowFrequency, policyTypeRecentlyActive, policyTypeResourceActive} {
+	for _, category := range []string{policyTypeDormant, policyTypeRecentlyActive, policyTypeResourceActive} {
 		t.Run(category, func(t *testing.T) {
 			w := policyWatchlist(t, category)
 			chain := newFakeChain()
