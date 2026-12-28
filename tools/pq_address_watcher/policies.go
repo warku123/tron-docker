@@ -15,8 +15,6 @@ const policyFile = "monitoring_policies.json"
 type EventPolicy struct {
 	Enabled   bool   `json:"enabled"`
 	MinAmount string `json:"min_amount,omitempty"`
-	Title     string `json:"title"`
-	Notice    string `json:"notice"`
 	minimum   int64
 }
 
@@ -56,12 +54,8 @@ func parsePolicies(data []byte) (map[string]*MonitoringPolicy, error) {
 			if _, ok := operationNames[kind]; !ok {
 				return nil, fmt.Errorf("category %s: unknown event %q", category, kind)
 			}
-			if e.Enabled && strings.TrimSpace(e.Title) == "" {
-				return nil, fmt.Errorf("category %s event %s: title is required", category, kind)
-			}
-			// Titles and notices are plain text, not executable templates.
-			if strings.ContainsAny(e.Title+e.Notice+p.Name, "{}\r\n") {
-				return nil, fmt.Errorf("category %s event %s: text must be one line without braces", category, kind)
+			if strings.ContainsAny(p.Name, "{}\r\n") {
+				return nil, fmt.Errorf("category %s: name must be one line without braces", category)
 			}
 			var err error
 			switch kind {
@@ -234,12 +228,17 @@ func policyRule(a Activity, entry WatchEntry) string {
 	}
 }
 
+// One shared alert template for every category. Only the address label and
+// the alert type vary; category settings decide which events alert at all.
 func policyFormat(a Activity, entry WatchEntry) *alertFormat {
 	kind := policyEvent(a)
-	e := entry.Policy.Events[kind]
+	typeName := operationNames[kind]
 	status := "（已打包，未固化）"
 	if activityFailed(a) {
-		status = "尝试（执行失败，未生效）"
+		if kind == KindTRXTransfer || kind == KindUSDTTransfer {
+			typeName += "尝试"
+		}
+		status = "（执行失败，未生效）"
 	} else if a.Result == "" {
 		status = "（执行结果待核实）"
 	}
@@ -247,12 +246,9 @@ func policyFormat(a Activity, entry WatchEntry) *alertFormat {
 	if label == "" {
 		label = defaultLabel
 	}
-	context := fmt.Sprintf("> 地址标签: %s\n> 账户分类: %s · %s\n> 操作类型: %s\n> 命中规则: %s\n",
-		label, entry.Category, entry.Policy.Name, operationNames[kind], policyRule(a, entry))
-	text := fmt.Sprintf("⚠️ *【%s】%s%s*\n%s{{message}}", label, e.Title, status, context)
-	if e.Notice != "" {
-		text += "> 核实建议: " + e.Notice + "\n"
-	}
+	context := fmt.Sprintf("> 地址标签: %s\n> 账户分类: %s · %s\n> 告警类型: %s\n> 命中规则: %s\n",
+		label, entry.Category, entry.Policy.Name, typeName, policyRule(a, entry))
+	text := fmt.Sprintf("⚠️ *【%s】%s%s*\n%s{{message}}", label, typeName, status, context)
 	return &alertFormat{
 		Slack:      text,
 		Correction: context + "{{message}}",

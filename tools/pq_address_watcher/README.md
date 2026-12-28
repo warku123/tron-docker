@@ -81,7 +81,7 @@ account's category. Replace both illustrative addresses before starting.
 
 `label` is an optional third column with the same header for both columns and rows.
 It appears in the title as `【label】` and in the body as `地址标签`. Use it to
-separate groups such as `老板地址` from `原有监控地址` without changing rules:
+separate groups such as `老板地址` from `沉睡候选地址` without changing rules:
 all addresses in one category still share that category's thresholds and
 switches. It must be one line of 1–32 characters without braces; blank or omitted
 uses `普通监控地址`. Editing only labels keeps permission baselines and affects new
@@ -89,8 +89,8 @@ alerts; alerts already queued or later corrected keep their original text.
 
 ```csv
 address,category,label
-TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,A,老板地址
-T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,C,原有监控地址
+TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,C,老板地址
+T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,A,沉睡候选地址
 ```
 
 Without labels, use `address,category` as the header and two columns per row.
@@ -108,15 +108,20 @@ Category alerts and corrections use Slack only, even with a phone URL set.
 Passive deposits alone never trigger alerts. Actual debits use the sender's
 category, including third-party USDT debits.
 
-Each category sets `name`, optional `description`, `notify_failed` and `events`.
-An omitted event is off. Set `enabled`, a single-line `title` and optional
-`notice` per event. `trx_transfer` and `usdt_transfer` require `min_amount`
+Each category sets `name` (an informational label on alerts), optional
+`description`, `notify_failed` and `events`. An omitted event is off. Set
+`enabled` per event; `trx_transfer` and `usdt_transfer` also require `min_amount`
 as a decimal string (up to six fractional digits). Other keys are
 `permission_update`, `usdt_approval`, `delegate_resource`, `undelegate_resource`,
 `stake`, `unstake`, `vote`, `contract_call` and `other_transactions`.
-The watcher adds the category, matched rule, transaction facts and result.
-Specific events take precedence over a generic owner notice. If receipts are
-delayed, a generic contract alert can precede a later detailed movement alert.
+
+Categories do not define message text. Every category uses one Slack template:
+title `【label】<告警类型><状态>`, lines for `地址标签`, `账户分类` (informational
+only), `告警类型` and `命中规则`, then the transaction facts and result.
+Only the label and the alert type change with the event; rules differ per
+category, wording does not. Specific events take precedence over a generic
+owner notice. If receipts are delayed, a generic contract alert can precede a
+later detailed movement alert.
 
 Edit the policy file before assigning a new category in the CSV. Both reload
 together. Unknown categories or malformed rules leave the last valid rules

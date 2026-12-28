@@ -1,5 +1,5 @@
 # Example addresses only. Classify and label real accounts manually before deployment.
 # The label is shown in the alert; blank or omitted means 普通监控地址.
 address,category,label
-TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,A,老板地址
-T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,C,原有监控地址
+TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,C,老板地址
+T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,A,沉睡候选地址

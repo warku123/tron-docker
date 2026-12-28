@@ -66,13 +66,13 @@ func TestCategoryPipelineFormattingAndCorrection(t *testing.T) {
 	if len(st.Outbox) != 1 {
 		t.Fatalf("category alerts must be Slack only: %+v", st.Outbox)
 	}
-	for _, text := range []string{"A · 沉睡候选账户", "命中规则", "158 USDT", "执行失败，未生效", "核实建议", "普通监控地址"} {
+	for _, text := range []string{"【普通监控地址】USDT 转出尝试（执行失败，未生效）", "地址标签: 普通监控地址", "账户分类: A · 沉睡候选账户", "告警类型: USDT 转出", "命中规则", "158 USDT"} {
 		if !strings.Contains(st.Outbox[0].Text, text) {
 			t.Fatal(text, st.Outbox[0].Text)
 		}
 	}
 	c := formatCorrection(st.Notified[0])
-	if !strings.Contains(c, "A · 沉睡候选账户") || !strings.Contains(c, "普通监控地址") || !strings.Contains(c, "回滚") || strings.Contains(c, "核实建议") || correctionPhone(p.cfg, st.Notified[0]) != "" {
+	if !strings.Contains(c, "地址标签: 普通监控地址") || !strings.Contains(c, "A · 沉睡候选账户") || !strings.Contains(c, "回滚") || correctionPhone(p.cfg, st.Notified[0]) != "" {
 		t.Fatal(c)
 	}
 }
@@ -82,7 +82,7 @@ func TestCategoryReloadAndValidation(t *testing.T) {
 	path := filepath.Join(filepath.Dir(w.path), policyFile)
 	before := w.Version()
 	data, _ := os.ReadFile(path)
-	for _, bad := range []string{`{}`, `null`, `{"C":null}`, `{"C":{"name":"x","events":{"typo":{"enabled":true,"title":"x"}}}}`, strings.Replace(string(data), `"100"`, `"-1"`, 1), strings.Replace(string(data), `"notify_failed"`, `"notify_faled"`, 1), string(data) + `{}`} {
+	for _, bad := range []string{`{}`, `null`, `{"C":null}`, `{"C":{"name":"x","events":{"typo":{"enabled":true}}}}`, `{"C":{"name":"x","events":{"trx_transfer":{"enabled":true,"min_amount":"0","title":"自定义标题"}}}}`, strings.Replace(string(data), `"100"`, `"-1"`, 1), strings.Replace(string(data), `"notify_failed"`, `"notify_faled"`, 1), string(data) + `{}`} {
 		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -162,8 +162,8 @@ func TestCategoryLabels(t *testing.T) {
 		}
 	}
 	out := s.Snapshot().Outbox
-	if len(out) != 2 || !strings.Contains(out[0].Text, "【老板地址】活跃账户 USDT 转出达到阈值") || !strings.Contains(out[0].Text, "地址标签: 老板地址") ||
-		!strings.Contains(out[1].Text, "【普通监控地址】低频账户 USDT 转出") {
+	if len(out) != 2 || !strings.Contains(out[0].Text, "【老板地址】USDT 转出（已打包，未固化）") || !strings.Contains(out[0].Text, "地址标签: 老板地址") ||
+		!strings.Contains(out[0].Text, "账户分类: C · 近期活跃账户") || !strings.Contains(out[1].Text, "【普通监控地址】USDT 转出") {
 		t.Fatalf("unexpected label output:\n%s\n%s", out[0].Text, out[1].Text)
 	}
 
@@ -207,6 +207,57 @@ func TestCategoryLabels(t *testing.T) {
 	if e, _ := w.Lookup(testAddrA); e.Label != "老板紧急核实" {
 		t.Fatal("last good labels should be retained")
 	}
+}
+
+// Categories decide rules only; the Slack template itself is shared.
+func TestCategoriesShareOneTemplate(t *testing.T) {
+	w := policyWatchlistRows(t, testAddrA+",A,老板地址\n"+testAddrB+",B,老板地址\n")
+	s := testStore(t)
+	pipe := receiptTestPipeline(&Config{}, w, s)
+	for _, owner := range []string{testAddrA, testAddrB} {
+		a := Activity{Key: owner, TxID: "same-tx", Owner: owner, Kind: KindTRXTransfer, AmountSun: 500, Result: "SUCCESS", BlockNum: 42}
+		if err := pipe.Handle(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := s.Snapshot().Outbox
+	if len(out) != 2 {
+		t.Fatal(len(out))
+	}
+	// Category A and B both use threshold 0; apart from the informational category
+	// line and the address fact, the two messages must be byte-identical.
+	strip := func(s string) string {
+		var kept []string
+		for _, line := range strings.Split(s, "\n") {
+			if !strings.HasPrefix(line, "> 账户分类:") && !strings.HasPrefix(line, "> 地址:") {
+				kept = append(kept, line)
+			}
+		}
+		return strings.Join(kept, "\n")
+	}
+	if strip(out[0].Text) != strip(out[1].Text) {
+		t.Fatalf("categories must share one template:\n%s\n---\n%s", out[0].Text, out[1].Text)
+	}
+	if !strings.Contains(out[0].Text, "【老板地址】TRX 转出") || !strings.Contains(out[0].Text, "告警类型: TRX 转出") {
+		t.Fatal(out[0].Text)
+	}
+}
+
+func policyWatchlistRows(t *testing.T, rows string) *Watchlist {
+	t.Helper()
+	p := writeTempWatchlist(t, "address,category,label\n"+rows)
+	data, err := os.ReadFile(policyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(p), policyFile), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := LoadWatchlist(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
 }
 
 func TestCategoryScanner(t *testing.T) {

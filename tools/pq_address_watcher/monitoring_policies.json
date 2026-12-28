@@ -4,17 +4,17 @@
     "description": "人工划入的沉睡候选，监控全部主动交易及实际资金转出，不自动降档",
     "notify_failed": true,
     "events": {
-      "trx_transfer": {"enabled": true, "min_amount": "0", "title": "沉睡候选账户 TRX 转出活动", "notice": "请核实操作来源及资金去向。"},
-      "usdt_transfer": {"enabled": true, "min_amount": "0", "title": "沉睡候选账户 USDT 转出活动", "notice": "请核实操作来源、交易发起方及资金去向。"},
-      "permission_update": {"enabled": true, "title": "沉睡候选账户权限变更活动", "notice": "请立即核实账户控制权限及签名门槛。"},
-      "usdt_approval": {"enabled": true, "title": "沉睡候选账户 USDT 授权活动", "notice": "请核实授权对象及额度，关注代扣风险。"},
-      "delegate_resource": {"enabled": true, "title": "沉睡候选账户资源委托", "notice": "请核实账户是否重新启用及委托对象。"},
-      "undelegate_resource": {"enabled": true, "title": "沉睡候选账户取消资源委托", "notice": "请核实账户重新启用及资源调整原因。"},
-      "stake": {"enabled": true, "title": "沉睡候选账户质押", "notice": "请核实账户重新启用及质押操作。"},
-      "unstake": {"enabled": true, "title": "沉睡候选账户解除质押", "notice": "请核实操作原因，关注后续资金提取及转移。"},
-      "vote": {"enabled": true, "title": "沉睡候选账户投票", "notice": "请核实账户重新活跃原因。"},
-      "contract_call": {"enabled": true, "title": "沉睡候选账户合约操作", "notice": "请核实目标合约及调用目的。"},
-      "other_transactions": {"enabled": true, "title": "沉睡候选账户主动交易", "notice": "请核实账户重新活跃及本次操作。"}
+      "trx_transfer": {"enabled": true, "min_amount": "0"},
+      "usdt_transfer": {"enabled": true, "min_amount": "0"},
+      "permission_update": {"enabled": true},
+      "usdt_approval": {"enabled": true},
+      "delegate_resource": {"enabled": true},
+      "undelegate_resource": {"enabled": true},
+      "stake": {"enabled": true},
+      "unstake": {"enabled": true},
+      "vote": {"enabled": true},
+      "contract_call": {"enabled": true},
+      "other_transactions": {"enabled": true}
     }
   },
   "B": {
@@ -22,10 +22,10 @@
     "description": "关注成功的资金转出、账户权限及 USDT 授权变更",
     "notify_failed": false,
     "events": {
-      "trx_transfer": {"enabled": true, "min_amount": "0", "title": "低频账户 TRX 转出", "notice": "请核实是否为计划内转账。"},
-      "usdt_transfer": {"enabled": true, "min_amount": "0", "title": "低频账户 USDT 转出", "notice": "请核实转账用途及接收地址。"},
-      "permission_update": {"enabled": true, "title": "低频账户权限变更", "notice": "请核实账户控制权限调整是否符合预期。"},
-      "usdt_approval": {"enabled": true, "title": "低频账户 USDT 授权变更", "notice": "请核实授权对象及额度。"}
+      "trx_transfer": {"enabled": true, "min_amount": "0"},
+      "usdt_transfer": {"enabled": true, "min_amount": "0"},
+      "permission_update": {"enabled": true},
+      "usdt_approval": {"enabled": true}
     }
   },
   "C": {
@@ -33,10 +33,10 @@
     "description": "按币种过滤成功的小额转出，持续关注权限与授权",
     "notify_failed": false,
     "events": {
-      "trx_transfer": {"enabled": true, "min_amount": "100", "title": "活跃账户 TRX 转出达到阈值", "notice": "请核实转出金额及资金去向。"},
-      "usdt_transfer": {"enabled": true, "min_amount": "100", "title": "活跃账户 USDT 转出达到阈值", "notice": "请核实转出金额及资金去向。"},
-      "permission_update": {"enabled": true, "title": "活跃账户权限变更", "notice": "请确认权限调整是否属于正常业务操作。"},
-      "usdt_approval": {"enabled": true, "title": "活跃账户 USDT 授权变更", "notice": "请核实授权对象及额度。"}
+      "trx_transfer": {"enabled": true, "min_amount": "100"},
+      "usdt_transfer": {"enabled": true, "min_amount": "100"},
+      "permission_update": {"enabled": true},
+      "usdt_approval": {"enabled": true}
     }
   },
   "D": {
@@ -44,10 +44,10 @@
     "description": "委托与取消委托不单独提醒，关注成功的资金转出及权限授权",
     "notify_failed": false,
     "events": {
-      "trx_transfer": {"enabled": true, "min_amount": "0", "title": "资源业务账户 TRX 转出", "notice": "请核实本次资金转出是否符合资源业务预期。"},
-      "usdt_transfer": {"enabled": true, "min_amount": "0", "title": "资源业务账户 USDT 转出", "notice": "请核实资源业务账户的转出用途。"},
-      "permission_update": {"enabled": true, "title": "资源业务账户权限变更", "notice": "请核实账户控制权限调整是否经过授权。"},
-      "usdt_approval": {"enabled": true, "title": "资源业务账户 USDT 授权变更", "notice": "请确认相应授权需求及授权额度。"}
+      "trx_transfer": {"enabled": true, "min_amount": "0"},
+      "usdt_transfer": {"enabled": true, "min_amount": "0"},
+      "permission_update": {"enabled": true},
+      "usdt_approval": {"enabled": true}
     }
   }
 }
