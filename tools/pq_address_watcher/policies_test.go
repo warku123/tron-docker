@@ -66,13 +66,13 @@ func TestCategoryPipelineFormattingAndCorrection(t *testing.T) {
 	if len(st.Outbox) != 1 {
 		t.Fatalf("category alerts must be Slack only: %+v", st.Outbox)
 	}
-	for _, text := range []string{"A · 沉睡候选账户", "命中规则", "158 USDT", "执行失败，未生效", "核实建议"} {
+	for _, text := range []string{"A · 沉睡候选账户", "命中规则", "158 USDT", "执行失败，未生效", "核实建议", "普通监控地址"} {
 		if !strings.Contains(st.Outbox[0].Text, text) {
 			t.Fatal(text, st.Outbox[0].Text)
 		}
 	}
 	c := formatCorrection(st.Notified[0])
-	if !strings.Contains(c, "A · 沉睡候选账户") || !strings.Contains(c, "回滚") || strings.Contains(c, "核实建议") || correctionPhone(p.cfg, st.Notified[0]) != "" {
+	if !strings.Contains(c, "A · 沉睡候选账户") || !strings.Contains(c, "普通监控地址") || !strings.Contains(c, "回滚") || strings.Contains(c, "核实建议") || correctionPhone(p.cfg, st.Notified[0]) != "" {
 		t.Fatal(c)
 	}
 }
@@ -139,6 +139,76 @@ func TestCategoryOwnerOperations(t *testing.T) {
 		t.Fatal("disabled token event bypassed via contract_call")
 	}
 }
+func TestCategoryLabels(t *testing.T) {
+	p := writeTempWatchlist(t, "address,category,label\n"+testAddrA+",C,老板地址\n"+testAddrB+",B,\n")
+	data, err := os.ReadFile(policyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pdir := filepath.Dir(p)
+	if err := os.WriteFile(filepath.Join(pdir, policyFile), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := LoadWatchlist(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := testStore(t)
+	pipe := receiptTestPipeline(&Config{}, w, s)
+	// Same category/threshold events, different labels.
+	for _, owner := range []string{testAddrA, testAddrB} {
+		if err := pipe.Handle(Activity{Key: owner, Owner: owner, Kind: KindUSDTTransfer, AmountUSDT: 100000000, Result: "SUCCESS"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := s.Snapshot().Outbox
+	if len(out) != 2 || !strings.Contains(out[0].Text, "【老板地址】活跃账户 USDT 转出达到阈值") || !strings.Contains(out[0].Text, "地址标签: 老板地址") ||
+		!strings.Contains(out[1].Text, "【普通监控地址】低频账户 USDT 转出") {
+		t.Fatalf("unexpected label output:\n%s\n%s", out[0].Text, out[1].Text)
+	}
+
+	// Label edits hot-reload, preserve baselines, and affect only new alerts.
+	st := testStore(t)
+	_ = st.SetWatchlist(w.Version(), w.Len())
+	oldRuleHash := strings.Split(w.Version(), ".")[0]
+	if err := os.WriteFile(p, []byte("address,category,label\n"+testAddrA+",C,老板紧急核实\n"+testAddrB+",B,原有监控地址\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := w.Reload(); err != nil || !changed {
+		t.Fatal(changed, err)
+	}
+	if strings.Split(w.Version(), ".")[0] != oldRuleHash {
+		t.Fatal("label change must not alter the rule hash")
+	}
+	if err := pipe.Handle(Activity{Key: "new", Owner: testAddrA, Kind: KindUSDTTransfer, AmountUSDT: 100000000, Result: "SUCCESS"}); err != nil {
+		t.Fatal(err)
+	}
+	out = s.Snapshot().Outbox
+	if !strings.Contains(out[0].Text, "【老板地址】") || !strings.Contains(out[2].Text, "【老板紧急核实】") {
+		t.Fatal("label edit should affect only new alerts")
+	}
+
+	// Invalid labels and mismatched headers are rejected, keeping last good config.
+	for _, bad := range []string{
+		"address,category,label\n" + testAddrA + ",C\n",
+		"address,category\n" + testAddrA + ",C,老板地址\n",
+		"address,category,tag\n" + testAddrA + ",C,老板地址\n",
+		"address,category,label\n" + testAddrA + ",C,{{message}}\n",
+		"address,category,label\n" + testAddrA + ",C,第一行\n第二行\n",
+		"address,category,label\n" + testAddrA + ",C," + strings.Repeat("老", 33) + "\n",
+	} {
+		if err := os.WriteFile(p, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if changed, err := w.Reload(); err == nil || changed {
+			t.Fatalf("accepted invalid label config: %q", bad)
+		}
+	}
+	if e, _ := w.Lookup(testAddrA); e.Label != "老板紧急核实" {
+		t.Fatal("last good labels should be retained")
+	}
+}
+
 func TestCategoryScanner(t *testing.T) {
 	for _, category := range []string{"A", "B", "C", "D"} {
 		t.Run(category, func(t *testing.T) {

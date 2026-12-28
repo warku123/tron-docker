@@ -79,11 +79,21 @@ Use the `address,category` header and keep [monitoring_policies.json](monitoring
 beside the CSV. Assign categories manually. A transaction never changes the
 account's category. Replace both illustrative addresses before starting.
 
+`label` is an optional third column with the same header for both columns and rows.
+It appears in the title as `【label】` and in the body as `地址标签`. Use it to
+separate groups such as `老板地址` from `原有监控地址` without changing rules:
+all addresses in one category still share that category's thresholds and
+switches. It must be one line of 1–32 characters without braces; blank or omitted
+uses `普通监控地址`. Editing only labels keeps permission baselines and affects new
+alerts; alerts already queued or later corrected keep their original text.
+
 ```csv
-address,category
-TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,A
-T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,C
+address,category,label
+TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,A,老板地址
+T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,C,原有监控地址
 ```
+
+Without labels, use `address,category` as the header and two columns per row.
 
 | Category | TRX / USDT per movement | Other owner operations | Failed transactions |
 |---|---|---|---|

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // WatchEntry is one candidate address and its per-address alert thresholds.
@@ -24,6 +25,7 @@ type WatchEntry struct {
 	Template   alertTemplate
 	Category   string
 	Policy     *MonitoringPolicy
+	Label      string
 }
 
 // Watchlist is a hot-reloadable set of candidate addresses.
@@ -139,10 +141,11 @@ func parseWatchlist(path string, data []byte, templates map[string]alertTemplate
 	r.FieldsPerRecord = -1
 
 	var (
-		entries      []WatchEntry
-		seen         = map[string]struct{}{}
-		templateOnly bool
-		categoryMode bool
+		entries       []WatchEntry
+		seen          = map[string]struct{}{}
+		templateOnly  bool
+		categoryMode  bool
+		categoryLabel bool
 	)
 	for {
 		record, err := r.Read()
@@ -172,27 +175,38 @@ func parseWatchlist(path string, data []byte, templates map[string]alertTemplate
 			if len(entries) > 0 || categoryMode {
 				return nil, "", fmt.Errorf("%s:%d: unexpected watchlist header", path, line)
 			}
-			categoryMode = len(fields) == 2 && fields[1] == "category"
+			categoryMode = (len(fields) == 2 || len(fields) == 3) && strings.EqualFold(fields[1], "category")
+			categoryLabel = categoryMode && len(fields) == 3 && strings.EqualFold(fields[2], "label")
+			if categoryMode && len(fields) == 3 && !categoryLabel {
+				return nil, "", fmt.Errorf("%s:%d: want address,category[,label]", path, line)
+			}
 			templateOnly = len(fields) == 4 && strings.EqualFold(fields[3], "template")
 			continue
 		}
 		if categoryMode {
-			if len(fields) != 2 {
-				return nil, "", fmt.Errorf("%s:%d: want address,category", path, line)
+			if (categoryLabel && len(fields) != 3) || (!categoryLabel && len(fields) != 2) {
+				return nil, "", fmt.Errorf("%s:%d: want address,category[,label] matching the header", path, line)
 			}
 			addr, category := fields[0], fields[1]
+			label := defaultLabel
+			if categoryLabel && fields[2] != "" {
+				label = fields[2]
+			}
 			if err := ValidateAddress(addr); err != nil {
 				return nil, "", fmt.Errorf("%s:%d: %w", path, line, err)
 			}
 			if _, ok := seen[addr]; ok {
 				return nil, "", fmt.Errorf("%s:%d: duplicate address %s", path, line, addr)
 			}
+			if err := validateLabel(label); err != nil {
+				return nil, "", fmt.Errorf("%s:%d: %w", path, line, err)
+			}
 			p := policies[category]
 			if p == nil {
 				return nil, "", fmt.Errorf("%s:%d: unknown category %q in %s", path, line, category, policyFile)
 			}
 			seen[addr] = struct{}{}
-			entries = append(entries, WatchEntry{Address: addr, Category: category, Policy: p,
+			entries = append(entries, WatchEntry{Address: addr, Category: category, Policy: p, Label: label,
 				MinTRXSun: p.Events[KindTRXTransfer].minimum, MinUSDTRaw: p.Events[KindUSDTTransfer].minimum,
 				Dormant: p.monitorsOwnerOperations(), Template: defaultTemplate})
 			continue
@@ -260,7 +274,9 @@ func parseWatchlist(path string, data []byte, templates map[string]alertTemplate
 		if e.Policy != nil {
 			items = append(items, e.Address+"|category:"+e.Category)
 			encoded, _ := json.Marshal(e.Policy)
-			bindings = append(bindings, e.Address+"|"+string(encoded))
+			// The label only changes wording: keep it out of the rule hash so
+			// editing it never resets permission baselines.
+			bindings = append(bindings, e.Address+"|"+e.Label+"|"+string(encoded))
 			continue
 		}
 		row := fmt.Sprintf("%s|%d|%d", e.Address, e.MinTRXSun, e.MinUSDTRaw)
@@ -279,6 +295,15 @@ func parseWatchlist(path string, data []byte, templates map[string]alertTemplate
 		version += "." + versionHash(bindings)
 	}
 	return entries, version, nil
+}
+
+const defaultLabel = "普通监控地址"
+
+func validateLabel(s string) error {
+	if strings.TrimSpace(s) == "" || utf8.RuneCountInString(s) > 32 || strings.ContainsAny(s, "{}\r\n") {
+		return fmt.Errorf("label must be one line of 1-32 characters without braces: %q", s)
+	}
+	return nil
 }
 
 func versionHash(items []string) string {

@@ -243,9 +243,13 @@ func policyFormat(a Activity, entry WatchEntry) *alertFormat {
 	} else if a.Result == "" {
 		status = "（执行结果待核实）"
 	}
-	context := fmt.Sprintf("> 账户分类: %s · %s\n> 操作类型: %s\n> 命中规则: %s\n",
-		entry.Category, entry.Policy.Name, operationNames[kind], policyRule(a, entry))
-	text := fmt.Sprintf("⚠️ *%s%s*\n%s{{message}}", e.Title, status, context)
+	label := entry.Label
+	if label == "" {
+		label = defaultLabel
+	}
+	context := fmt.Sprintf("> 地址标签: %s\n> 账户分类: %s · %s\n> 操作类型: %s\n> 命中规则: %s\n",
+		label, entry.Category, entry.Policy.Name, operationNames[kind], policyRule(a, entry))
+	text := fmt.Sprintf("⚠️ *【%s】%s%s*\n%s{{message}}", label, e.Title, status, context)
 	if e.Notice != "" {
 		text += "> 核实建议: " + e.Notice + "\n"
 	}
