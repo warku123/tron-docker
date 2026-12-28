@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"strings"
 	"sync"
 	"time"
 )
@@ -78,32 +77,26 @@ func (p *Pipeline) Handle(a Activity) error {
 		return nil
 	}
 
-	tmpl := entry.Template
-	format := &alertFormat{Slack: tmpl.Slack}
-	rec := NotifiedRecord{Owner: a.Owner, TxID: a.TxID, Kind: a.Kind, BlockNum: a.BlockNum}
-	body := formatAlert(a, p.snapshot(a))
-	label := tmpl.Name
-	phoneText := ""
-	if p.cfg.PhoneAlertURL != "" && entry.Policy == nil && tmpl.callFor(a.Kind) {
-		format.Phone = tmpl.Phone
-		phoneText = renderTemplate(format.Phone, phoneAlertText(a), rec)
-	}
+	// Category alerts use the single hardcoded Slack template and are Slack-only.
+	// Legacy lists keep the legacy format and optional phone delivery.
+	text, context, phoneText, label := "", "", "", "legacy"
 	if entry.Policy != nil {
-		format = policyFormat(a, entry)
+		text, context = policyText(a, entry, p.snapshot(a))
 		label = entry.Category + "/" + policyEvent(a)
-		// The category title replaces the generic first line. Keep the
-		// operation details, permission diff and transaction facts below it.
-		_, body, _ = strings.Cut(body, "\n")
+	} else {
+		text = formatAlert(a, p.snapshot(a))
+		if p.cfg.PhoneAlertURL != "" {
+			phoneText = phoneAlertText(a)
+		}
 	}
-	text := renderTemplate(format.Slack, body, rec)
-	queued, err := p.store.enqueueAlert(a, text, phoneText, format)
+	queued, err := p.store.enqueueAlert(a, text, phoneText, entry.Policy != nil, context)
 	if err != nil {
 		return fmt.Errorf("persist alert for tx %s: %w", a.TxID, err)
 	}
 	if !queued {
 		return nil
 	}
-	p.log.Printf("告警已入队: %s，地址 %s，金额=%s，tx=%s block=%d source=%s template=%s",
+	p.log.Printf("告警已入队: %s，地址 %s，金额=%s，tx=%s block=%d source=%s rule=%s",
 		a.Kind, a.Owner, activityAmountText(a), a.TxID, a.BlockNum, a.Source, label)
 	p.notifier.Kick()
 	return nil

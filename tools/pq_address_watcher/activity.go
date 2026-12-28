@@ -207,31 +207,45 @@ func activityFailed(a Activity) bool {
 	return a.Result != "" && a.Result != "SUCCESS"
 }
 
+// formatAlert is the fixed legacy-format message (per-address thresholds).
 func formatAlert(a Activity, snap accountSnapshot) string {
 	var b strings.Builder
-	failed := activityFailed(a)
-	switch a.Kind {
-	case KindActive:
-		fmt.Fprintf(&b, ":warning: *PQ 沉睡账户主动交易（已打包，未固化）*\n> 类型: %s\n", a.ContractType)
-		if failed {
-			b.WriteString("> 交易执行失败，未生效。\n")
-		}
-	case KindApproval:
-		fmt.Fprintf(&b, ":warning: *PQ 候选账户 USDT 授权变更（已打包，未固化）*\n> 授权对象: %s\n> 授权额度: %s\n", a.To, a.Allowance)
-	case KindPermissionUpdate:
+	switch {
+	case a.Kind == KindActive:
+		b.WriteString(":warning: *PQ 沉睡账户主动交易（已打包，未固化）*\n")
+	case a.Kind == KindApproval:
+		b.WriteString(":warning: *PQ 候选账户 USDT 授权变更（已打包，未固化）*\n")
+	case a.Kind == KindPermissionUpdate:
 		b.WriteString(":warning: *PQ 候选账户权限变更（已打包，未固化）*\n")
-	case KindUSDTTransfer:
-		if failed {
+	case a.Kind == KindUSDTTransfer:
+		if activityFailed(a) {
 			b.WriteString(":warning: *PQ 候选账户 USDT 转出尝试（执行失败，未生效）*\n")
 		} else {
 			b.WriteString(":rotating_light: *PQ 候选账户 USDT 转出（已打包，未固化）*\n")
 		}
 	default:
-		if failed {
+		if activityFailed(a) {
 			b.WriteString(":warning: *PQ 候选账户 TRX 转出尝试（执行失败，未生效）*\n")
 		} else {
 			b.WriteString(":rotating_light: *PQ 候选账户 TRX 转出（已打包，未固化）*\n")
 		}
+	}
+	b.WriteString(formatFacts(a, snap))
+	return b.String()
+}
+
+// formatFacts renders the factual lines shared by every alert format.
+func formatFacts(a Activity, snap accountSnapshot) string {
+	var b strings.Builder
+	failed := activityFailed(a)
+	switch a.Kind {
+	case KindActive:
+		fmt.Fprintf(&b, "> 类型: %s\n", a.ContractType)
+		if failed {
+			b.WriteString("> 交易执行失败，未生效。\n")
+		}
+	case KindApproval:
+		fmt.Fprintf(&b, "> 授权对象: %s\n> 授权额度: %s\n", a.To, a.Allowance)
 	}
 	fmt.Fprintf(&b, "> 地址: `%s`\n", a.Owner)
 	name := snap.Name
@@ -320,28 +334,20 @@ func phoneAlertText(a Activity) string {
 func formatCorrection(rec NotifiedRecord) string {
 	var b strings.Builder
 	b.WriteString(":warning: *PQ 告警更正：交易已回滚*\n")
+	b.WriteString(rec.Context)
 	fmt.Fprintf(&b, "> 地址: `%s`\n", rec.Owner)
 	fmt.Fprintf(&b, "> 交易: <https://tronscan.org/#/transaction/%s|%s>\n", rec.TxID, shortHash(rec.TxID))
 	fmt.Fprintf(&b, "> 原区块: %s\n", addThousands(strconv.FormatInt(rec.BlockNum, 10)))
 	b.WriteString("> 说明: 原区块已被分叉替换，之前的告警不再代表主链状态。\n")
-	if rec.Format != nil {
-		if rec.Format.Correction != "" {
-			return renderTemplate(rec.Format.Correction, b.String(), rec)
-		}
-		return renderTemplate(rec.Format.Slack, b.String(), rec)
-	}
 	return b.String()
 }
 
 func correctionPhone(cfg *Config, rec NotifiedRecord) string {
-	if cfg.PhoneAlertURL == "" || (rec.Format != nil && rec.Format.Phone == "") {
+	if cfg.PhoneAlertURL == "" || rec.SlackOnly {
 		return ""
 	}
-	text := fmt.Sprintf("PQ 告警更正：交易 %s（原区块 %d）已被分叉回滚。", rec.TxID, rec.BlockNum)
-	if rec.Format != nil {
-		return renderTemplate(rec.Format.Phone, text, rec)
-	}
-	return text
+	return fmt.Sprintf("PQ 告警更正：交易 %s（原区块 %d）已被分叉回滚。",
+		rec.TxID, rec.BlockNum)
 }
 
 // formatReceiptGap explains that a block's contract receipts could not be read.

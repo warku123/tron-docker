@@ -16,28 +16,28 @@ import (
 	"unicode/utf8"
 )
 
-// WatchEntry is one candidate address and its per-address alert thresholds.
+// WatchEntry is one watched address: either bound to a category policy, or a
+// legacy per-address entry with its own thresholds and dormant flag.
 type WatchEntry struct {
 	Address    string
 	MinTRXSun  int64
 	MinUSDTRaw int64
 	Dormant    bool
-	Template   alertTemplate
 	Category   string
 	Policy     *MonitoringPolicy
 	Label      string
 }
 
-// Watchlist is a hot-reloadable set of candidate addresses.
+// Watchlist is a hot-reloadable set of watched addresses. If a policy file sits
+// next to the CSV it is validated and reloaded together with the CSV.
 type Watchlist struct {
-	path         string
-	mu           sync.RWMutex
-	entries      []WatchEntry
-	byAddr       map[string]WatchEntry
-	version      string
-	files        [3][sha256.Size]byte
-	hasTemplates bool
-	hasPolicies  bool
+	path        string
+	mu          sync.RWMutex
+	entries     []WatchEntry
+	byAddr      map[string]WatchEntry
+	version     string
+	files       [2][sha256.Size]byte
+	hasPolicies bool
 }
 
 func LoadWatchlist(path string) (*Watchlist, error) {
@@ -48,46 +48,35 @@ func LoadWatchlist(path string) (*Watchlist, error) {
 	return w, nil
 }
 
-// Validate the watchlist and its configuration before publishing changes.
-// Content hashes also catch atomic replacements with the same size and mtime.
+// Validate both files and publish them atomically, so a CSV edit and its policy
+// edit never mix. Content hashes catch atomic replacements with equal size and
+// mtime. A malformed edit keeps the last valid configuration running.
 func (w *Watchlist) Reload() (bool, error) {
 	csvData, err := os.ReadFile(w.path)
 	if err != nil {
 		return false, fmt.Errorf("read watchlist: %w", err)
 	}
-	path := filepath.Join(filepath.Dir(w.path), templateFile)
-	data, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
-		return false, fmt.Errorf("read alert templates: %w", err)
-	}
-	policyData, policyErr := os.ReadFile(filepath.Join(filepath.Dir(w.path), policyFile))
+	policyPath := filepath.Join(filepath.Dir(w.path), policyFile)
+	policyData, policyErr := os.ReadFile(policyPath)
 	if policyErr != nil && !os.IsNotExist(policyErr) {
 		return false, fmt.Errorf("read policies: %w", policyErr)
 	}
-	files := [3][sha256.Size]byte{sha256.Sum256(csvData), sha256.Sum256(data), sha256.Sum256(policyData)}
+	files := [2][sha256.Size]byte{sha256.Sum256(csvData), sha256.Sum256(policyData)}
 	w.mu.RLock()
-	missing := w.hasTemplates && os.IsNotExist(err)
 	missingPolicy := w.hasPolicies && os.IsNotExist(policyErr)
-	unchanged := files == w.files && (data != nil) == w.hasTemplates && (policyData != nil) == w.hasPolicies
+	unchanged := files == w.files && (policyData != nil) == w.hasPolicies
 	w.mu.RUnlock()
-	if missing {
-		return false, fmt.Errorf("read alert templates: %w", err)
-	}
 	if missingPolicy {
 		return false, fmt.Errorf("read policies: %w", policyErr)
 	}
 	if unchanged {
 		return false, nil
 	}
-	templates, err := parseTemplates(data)
-	if err != nil {
-		return false, fmt.Errorf("%s: %w", path, err)
-	}
 	policies, err := parsePolicies(policyData)
 	if err != nil {
-		return false, fmt.Errorf("%s: %w", policyFile, err)
+		return false, fmt.Errorf("%s: %w", policyPath, err)
 	}
-	entries, version, err := parseWatchlist(w.path, csvData, templates, policies)
+	entries, version, err := parseWatchlist(w.path, csvData, policies)
 	if err != nil {
 		return false, err
 	}
@@ -100,7 +89,6 @@ func (w *Watchlist) Reload() (bool, error) {
 	w.byAddr = byAddr
 	w.version = version
 	w.files = files
-	w.hasTemplates = data != nil
 	w.hasPolicies = policyData != nil
 	w.mu.Unlock()
 	return true, nil
@@ -133,8 +121,10 @@ func (w *Watchlist) Entries() []WatchEntry {
 	return out
 }
 
-// Category lists require an explicit header. Legacy lists can omit it.
-func parseWatchlist(path string, data []byte, templates map[string]alertTemplate, policies map[string]*MonitoringPolicy) ([]WatchEntry, string, error) {
+// Two formats are accepted:
+//   - address,category[,label] (header required for category lists)
+//   - address,min_trx,min_usdt[,dormant] (legacy; header optional)
+func parseWatchlist(path string, data []byte, policies map[string]*MonitoringPolicy) ([]WatchEntry, string, error) {
 	r := csv.NewReader(bytes.NewReader(data))
 	r.Comment = '#'
 	r.TrimLeadingSpace = true
@@ -143,7 +133,6 @@ func parseWatchlist(path string, data []byte, templates map[string]alertTemplate
 	var (
 		entries       []WatchEntry
 		seen          = map[string]struct{}{}
-		templateOnly  bool
 		categoryMode  bool
 		categoryLabel bool
 	)
@@ -180,7 +169,6 @@ func parseWatchlist(path string, data []byte, templates map[string]alertTemplate
 			if categoryMode && len(fields) == 3 && !categoryLabel {
 				return nil, "", fmt.Errorf("%s:%d: want address,category[,label]", path, line)
 			}
-			templateOnly = len(fields) == 4 && strings.EqualFold(fields[3], "template")
 			continue
 		}
 		if categoryMode {
@@ -208,22 +196,14 @@ func parseWatchlist(path string, data []byte, templates map[string]alertTemplate
 			seen[addr] = struct{}{}
 			entries = append(entries, WatchEntry{Address: addr, Category: category, Policy: p, Label: label,
 				MinTRXSun: p.Events[KindTRXTransfer].minimum, MinUSDTRaw: p.Events[KindUSDTTransfer].minimum,
-				Dormant: p.monitorsOwnerOperations(), Template: defaultTemplate})
+				Dormant: p.monitorsOwnerOperations()})
 			continue
 		}
-		// An explicit template header lets a three-column list add just one
-		// column. Without a header the fourth field remains the dormant flag.
-		if templateOnly && len(fields) >= 4 {
-			if len(fields) != 4 {
-				return nil, "", fmt.Errorf("%s:%d: want address,min_trx,min_usdt,template", path, line)
-			}
-			fields = append(fields[:3], "", fields[3])
-		}
-		if len(fields) < 3 || len(fields) > 5 {
-			return nil, "", fmt.Errorf("%s:%d: want address,min_trx,min_usdt[,dormant[,template]]", path, line)
+		if len(fields) < 3 || len(fields) > 4 {
+			return nil, "", fmt.Errorf("%s:%d: want address,min_trx,min_usdt[,dormant]", path, line)
 		}
 		dormant := false
-		if len(fields) >= 4 {
+		if len(fields) == 4 {
 			switch strings.ToLower(fields[3]) {
 			case "true":
 				dormant = true
@@ -231,14 +211,6 @@ func parseWatchlist(path string, data []byte, templates map[string]alertTemplate
 			default:
 				return nil, "", fmt.Errorf("%s:%d: dormant must be true or false", path, line)
 			}
-		}
-		name := "default"
-		if len(fields) == 5 && fields[4] != "" {
-			name = fields[4]
-		}
-		tmpl, ok := templates[name]
-		if !ok {
-			return nil, "", fmt.Errorf("%s:%d: unknown template %q in %s", path, line, name, templateFile)
 		}
 		addr := fields[0]
 		if err := ValidateAddress(addr); err != nil {
@@ -259,7 +231,6 @@ func parseWatchlist(path string, data []byte, templates map[string]alertTemplate
 		entries = append(entries, WatchEntry{
 			Address:    addr,
 			Dormant:    dormant,
-			Template:   tmpl,
 			MinTRXSun:  trxSun,
 			MinUSDTRaw: usdtRaw,
 		})
@@ -272,10 +243,10 @@ func parseWatchlist(path string, data []byte, templates map[string]alertTemplate
 	var bindings []string
 	for _, e := range entries {
 		if e.Policy != nil {
+			// Rule settings belong to the first hash so changing them rebuilds
+			// permission baselines; labels only affect wording (second hash).
 			items = append(items, e.Address+"|category:"+e.Category)
 			encoded, _ := json.Marshal(e.Policy)
-			// The label only changes wording: keep it out of the rule hash so
-			// editing it never resets permission baselines.
 			bindings = append(bindings, e.Address+"|"+e.Label+"|"+string(encoded))
 			continue
 		}
@@ -284,12 +255,7 @@ func parseWatchlist(path string, data []byte, templates map[string]alertTemplate
 			row += "|dormant"
 		}
 		items = append(items, row)
-		if !e.Template.isDefault() {
-			encoded, _ := json.Marshal(e.Template)
-			bindings = append(bindings, e.Address+"|"+string(encoded))
-		}
 	}
-	// Preserve legacy versions and permission baselines across template edits.
 	version := versionHash(items)
 	if len(bindings) != 0 {
 		version += "." + versionHash(bindings)

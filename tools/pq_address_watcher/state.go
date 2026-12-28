@@ -35,16 +35,17 @@ type BlockRef struct {
 }
 
 type NotifiedRecord struct {
-	Key        string       `json:"key"`
-	TxID       string       `json:"tx_id"`
-	BlockNum   int64        `json:"block_num"`
-	BlockHash  string       `json:"block_hash"`
-	Owner      string       `json:"owner"`
-	Kind       string       `json:"kind"`
-	AmountSun  int64        `json:"amount_sun"`
-	NotifiedAt int64        `json:"notified_at"`
-	Corrected  bool         `json:"corrected"`
-	Format     *alertFormat `json:"format,omitempty"`
+	Key        string `json:"key"`
+	TxID       string `json:"tx_id"`
+	BlockNum   int64  `json:"block_num"`
+	BlockHash  string `json:"block_hash"`
+	Owner      string `json:"owner"`
+	Kind       string `json:"kind"`
+	AmountSun  int64  `json:"amount_sun"`
+	NotifiedAt int64  `json:"notified_at"`
+	Corrected  bool   `json:"corrected"`
+	Context    string `json:"context,omitempty"`
+	SlackOnly  bool   `json:"slack_only,omitempty"`
 }
 
 type Pending struct {
@@ -256,7 +257,7 @@ func (s *Store) SetWatchlist(version string, count int) error {
 		return nil
 	}
 	// An address can leave and rejoin the list after unobserved changes.
-	// Only the suffix changes when operators edit notification templates.
+	// Only the suffix changes when operators edit labels or thresholds.
 	oldList, _, _ := strings.Cut(s.st.WatchlistVersion, ".")
 	newList, _, _ := strings.Cut(version, ".")
 	if oldList != newList {
@@ -296,10 +297,10 @@ func (s *Store) full(phoneText string) bool {
 // handled, and an error when the alert could not be persisted. On error the
 // in-memory state is rolled back so the block can be rescanned safely.
 func (s *Store) EnqueueAlert(a Activity, text, phoneText string) (bool, error) {
-	return s.enqueueAlert(a, text, phoneText, nil)
+	return s.enqueueAlert(a, text, phoneText, false, "")
 }
 
-func (s *Store) enqueueAlert(a Activity, text, phoneText string, format *alertFormat) (bool, error) {
+func (s *Store) enqueueAlert(a Activity, text, phoneText string, slackOnly bool, context string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.known[a.Key]; ok {
@@ -317,7 +318,8 @@ func (s *Store) enqueueAlert(a Activity, text, phoneText string, format *alertFo
 		Kind:       a.Kind,
 		AmountSun:  a.AmountSun,
 		NotifiedAt: time.Now().Unix(),
-		Format:     format,
+		Context:    context,
+		SlackOnly:  slackOnly,
 	})
 	before := len(s.st.Outbox)
 	s.appendDelivery(Pending{

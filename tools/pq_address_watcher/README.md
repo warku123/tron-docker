@@ -6,9 +6,10 @@ dormant-account activity. Alerts go out on newly packed blocks before solidifica
 
 ## Features
 
-- A hot-reloaded CSV assigns each address to a category. Each category defines
-  per-event Slack messages, transfer thresholds and failure handling. Legacy
-  lists with per-address thresholds remain supported.
+- A hot-reloaded CSV assigns each address to a category and an optional label.
+  [monitoring_policies.json](monitoring_policies.json) defines monitoring rules per
+  category (switches, thresholds, failure handling). Message wording is fixed
+  in code. Legacy lists with per-address thresholds remain supported.
 - TRX transfers, including TRX attached to a contract call and internal TRX
   transfers when the node stores them.
 - USDT `Transfer` logs matched on the log sender, so a third-party
@@ -75,17 +76,17 @@ docker compose run --rm --entrypoint sh pq-address-watcher \
 
 ## Watchlist
 
-Use the `address,category` header and keep [monitoring_policies.json](monitoring_policies.json)
-beside the CSV. Assign categories manually. A transaction never changes the
-account's category. Replace both illustrative addresses before starting.
+Assign each address to a category with the `address,category` header and keep
+[monitoring_policies.json](monitoring_policies.json) beside the CSV. Categories
+are assigned manually: an account's transactions never move it to another
+category. Replace the illustrative addresses in
+[watchlist.categories.example.csv](watchlist.categories.example.csv).
 
-`label` is an optional third column with the same header for both columns and rows.
-It appears in the title as `【label】` and in the body as `地址标签`. Use it to
-separate groups such as `老板地址` from `沉睡候选地址` without changing rules:
-all addresses in one category still share that category's thresholds and
-switches. It must be one line of 1–32 characters without braces; blank or omitted
-uses `普通监控地址`. Editing only labels keeps permission baselines and affects new
-alerts; alerts already queued or later corrected keep their original text.
+`label` is an optional third column (`address,category,label` in the header and
+three columns per row; two columns everywhere without a label header). Use it to
+tell groups apart, for example `老板地址` versus `沉睡候选地址`, without changing
+rules. It must be one line of 1-32 characters without `{`, `}` or newlines; blank
+or omitted means `普通监控地址`.
 
 ```csv
 address,category,label
@@ -93,117 +94,70 @@ TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,C,老板地址
 T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,A,沉睡候选地址
 ```
 
-Without labels, use `address,category` as the header and two columns per row.
+The preset categories in `monitoring_policies.json`:
 
 | Category | TRX / USDT per movement | Other owner operations | Failed transactions |
 |---|---|---|---|
 | A · 沉睡候选 | Any positive amount | All, including contract calls | Report |
 | B · 低频观察 | Any positive amount | Off | Skip |
-| C · 近期活跃 | ≥ 100 TRX or ≥ 100 USDT | Off | Skip |
+| C · 近期活跃 | >= 100 TRX or >= 100 USDT | Off | Skip |
 | D · 资源委托活跃 | Any positive amount | Off, including delegation | Skip |
 
-All four presets monitor permission updates and USDT approvals regardless of
-amount. B/C/D require `SUCCESS`; A labels missing results as unverified.
-Category alerts and corrections use Slack only, even with a phone URL set.
-Passive deposits alone never trigger alerts. Actual debits use the sender's
-category, including third-party USDT debits.
+All four monitor permission updates and USDT approvals regardless of amount.
+B/C/D require `SUCCESS`; A labels missing results as unverified. Passive deposits
+alone never alert; third-party USDT debits use the debited account's category.
 
-Each category sets `name` (an informational label on alerts), optional
-`description`, `notify_failed` and `events`. An omitted event is off. Set
-`enabled` per event; `trx_transfer` and `usdt_transfer` also require `min_amount`
-as a decimal string (up to six fractional digits). Other keys are
+Each category sets `name` (informational), `notify_failed` and `events`. An
+omitted event is off. `enabled` toggles an event; `trx_transfer` and `usdt_transfer`
+also require `min_amount` as a decimal string (up to six decimals). Other keys are
 `permission_update`, `usdt_approval`, `delegate_resource`, `undelegate_resource`,
 `stake`, `unstake`, `vote`, `contract_call` and `other_transactions`.
 
-Categories do not define message text. Every category uses one Slack template:
-title `【label】<告警类型><状态>`, lines for `地址标签`, `账户分类` (informational
-only), `告警类型` and `命中规则`, then the transaction facts and result.
-Only the label and the alert type change with the event; rules differ per
-category, wording does not. Specific events take precedence over a generic
-owner notice. If receipts are delayed, a generic contract alert can precede a
-later detailed movement alert.
+Edit `monitoring_policies.json` before assigning a new category in the CSV; both
+reload together. Invalid edits keep the last valid rules running and are logged.
+Changing rules rebuilds permission baselines; editing only labels does not.
 
-Edit the policy file before assigning a new category in the CSV. Both reload
-together. Unknown categories or malformed rules leave the last valid rules
-running and fail startup if still present on restart. Retries and corrections
-retain the original context. Category mode needs no `alert_templates.json`.
+### Message format (fixed in code)
+
+Every category alert uses one hardcoded Slack format. Only the **label** and the
+**alert type** change with the event; `账户分类` and `命中规则` are informational
+lines derived from configuration:
+
+```text
+⚠️ *【老板地址】USDT 转出（已打包，未固化）*
+> 地址标签: 老板地址
+> 账户分类: C · 近期活跃账户
+> 告警类型: USDT 转出
+> 命中规则: 单笔 USDT 转出 ≥ 100 USDT
+> 地址: `T...`
+...
+```
+
+Failed attempts add `尝试` (for transfers) and `（执行失败，未生效）` to the
+title. Category alerts and their fork corrections are Slack-only even when
+`phone_alert_url` is set. Corrections keep the original label, category and
+alert type, and queued messages are never rewritten by a reload. Specific events
+take precedence over a generic owner notice. If receipts are delayed, a generic
+contract alert can precede a later detailed movement alert.
 
 ### Legacy watchlists
 
-`watchlist.csv` accepts the original three columns, an optional `dormant`
-flag and an optional `template` name.
+`watchlist.csv` accepts `address,min_trx,min_usdt[,dormant]` (header optional).
+A malformed file keeps the previous list and logs the error.
 
 ```text
-address,min_trx,min_usdt,dormant,template
-TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,100,1000,true,dormant
-T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,100000,1000000,false,resource
+address,min_trx,min_usdt,dormant
+TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,100,1000,true
+T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb,100000,1000000,false
 ```
 
-- `address` — base58 TRON address.
-- `min_trx` — decimal TRX; outgoing TRX at or above it is reported.
-- `min_usdt` — decimal USDT; outgoing USDT at or above it is reported.
-- `dormant` — set to `true` for a manually identified dormant account.
-  Blank or omitted means `false`. Each packed transaction initiated by that
-  address qualifies, including below-threshold transfers, voting, staking and
-  failed calls. A specific alert for that account in the same scan takes
-  precedence. A delayed receipt can add a more specific alert later.
-  Passive deposits and third-party debits do not qualify as active use.
+- `min_trx`, `min_usdt` — decimal thresholds; outgoing amounts >= them are reported.
+- `dormant` — `true` also reports every other owner-initiated transaction.
+  A specific alert for the same account in the same scan takes precedence.
+  Passive deposits and third-party debits do not qualify.
 
-- `template` — case-sensitive name in `alert_templates.json`. Blank or omitted
-  selects `default`. Choosing a template never changes `dormant` or the thresholds.
-
-To add just one column to a three-column CSV, use this explicit header.
-
-```csv
-address,min_trx,min_usdt,template
-TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t,100,1000,low_frequency
-```
-
-Without a header, column four always means `dormant`. Use `,,resource` after
-`min_usdt` to leave the flag blank. Blank lines and `#` comments are ignored.
-
-### Legacy notification templates
-
-Edit [alert_templates.json](alert_templates.json) next to the CSV. Compose
-mounts the whole directory. Each JSON array entry defines one named preset.
-
-```json
-[
-  {
-    "name": "resource",
-    "slack": "*【资源业务账户】*\n{{message}}",
-    "phone": "资源业务账户。{{message}}",
-    "phone_events": ["permission_update", "usdt_approval"]
-  }
-]
-```
-
-| Preset | Slack | Phone when `phone_alert_url` is configured |
-|---|---|---|
-| `default` | Original message | All matched events |
-| `dormant` | Priority review | All matched events |
-| `low_frequency` | Check planned operations | Transfers, permissions and approvals |
-| `active` | Active account label | Permissions and approvals |
-| `resource` | Check planned resource operations | Permissions and approvals |
-
-- `name` must be unique and use letters A–Z, a–z, digits, `_` or `-`.
-- `slack` is required. `phone` defaults to `{{message}}`. Each pattern must
-  include `{{message}}` exactly once to retain the original details and failure
-  warnings. Other placeholders are `{{address}}`, `{{txid}}`, `{{block}}` and
-  `{{kind}}`. Braces are reserved for placeholders. Values are inserted once.
-- `phone_events` accepts `trx_transfer`, `usdt_transfer`, `permission_update`,
-  `usdt_approval` and `active` (the dormant flag's fallback event). Omit the list
-  for all matches or use `[]` for Slack only. Approvals include revocations.
-  Templates use the global destinations and cannot enable a disabled phone hook.
-  Slack receives all matched alerts.
-- The watcher validates and reloads the CSV and templates together. Add a new
-  template before referring to it in the CSV. An invalid edit keeps the last
-  valid pair and logs the error. At startup an unknown name or invalid file
-  stops loading. Older deployments without the JSON file have the built-in
-  `default` preset. A template-only edit preserves permission snapshots.
-- Edits affect new alerts. Retries keep the queued text. Fork corrections reuse
-  the original formats and phone selection while the phone hook remains enabled.
-  Reloading alone sends no notifications.
+Legacy alerts use `formatAlert` in code and go to the phone hook too when
+`phone_alert_url` is set.
 
 ## Alerts
 
@@ -309,7 +263,7 @@ Slack's plain `ok` is accepted. Verify paging at the receiver.
 ## Upgrade and rollback
 
 Stop the old container and back up the data volume, configuration, CSV
-and the policy or template files together. Keep the same volume when starting this build. It reads version 2
+and `monitoring_policies.json` together. Keep the same volume when starting this build. It reads version 2
 state, separates combined pending deliveries and writes version 3 state.
 Before rolling back, drain pending deliveries and receipt retries if possible.
 Stop the watcher and restore the pre-upgrade volume and CSV with the previous

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 )
 
@@ -24,6 +25,8 @@ type MonitoringPolicy struct {
 	NotifyFailed bool                   `json:"notify_failed"`
 	Events       map[string]EventPolicy `json:"events"`
 }
+
+var categoryName = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 var operationNames = map[string]string{
 	KindTRXTransfer: "TRX 转出", KindUSDTTransfer: "USDT 转出",
@@ -47,7 +50,7 @@ func parsePolicies(data []byte) (map[string]*MonitoringPolicy, error) {
 		return nil, errors.New("expected one non-empty category object")
 	}
 	for category, p := range policies {
-		if !templateName.MatchString(category) || p == nil || strings.TrimSpace(p.Name) == "" || len(p.Events) == 0 {
+		if !categoryName.MatchString(category) || p == nil || strings.TrimSpace(p.Name) == "" || len(p.Events) == 0 {
 			return nil, fmt.Errorf("invalid category %q: require name and events", category)
 		}
 		for kind, e := range p.Events {
@@ -228,9 +231,10 @@ func policyRule(a Activity, entry WatchEntry) string {
 	}
 }
 
-// One shared alert template for every category. Only the address label and
-// the alert type vary; category settings decide which events alert at all.
-func policyFormat(a Activity, entry WatchEntry) *alertFormat {
+// policyText renders the single Slack template shared by all categories. Only
+// the address label and the alert type change with the event; the category is
+// shown as an informational line. Returns the message and its context lines.
+func policyText(a Activity, entry WatchEntry, snap accountSnapshot) (string, string) {
 	kind := policyEvent(a)
 	typeName := operationNames[kind]
 	status := "（已打包，未固化）"
@@ -248,9 +252,6 @@ func policyFormat(a Activity, entry WatchEntry) *alertFormat {
 	}
 	context := fmt.Sprintf("> 地址标签: %s\n> 账户分类: %s · %s\n> 告警类型: %s\n> 命中规则: %s\n",
 		label, entry.Category, entry.Policy.Name, typeName, policyRule(a, entry))
-	text := fmt.Sprintf("⚠️ *【%s】%s%s*\n%s{{message}}", label, typeName, status, context)
-	return &alertFormat{
-		Slack:      text,
-		Correction: context + "{{message}}",
-	}
+	text := fmt.Sprintf("⚠️ *【%s】%s%s*\n%s%s", label, typeName, status, context, formatFacts(a, snap))
+	return text, context
 }
