@@ -1,0 +1,5 @@
+config.json
+data/
+logs/
+*.log
+shielded_pool_watcher

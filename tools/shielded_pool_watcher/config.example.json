@@ -1,0 +1,35 @@
+{
+  "node": {
+    "url": "http://34.195.52.104:8090",
+    "poll_interval_seconds": 15,
+    "timeout_seconds": 20,
+    "solidified_only": true,
+    "start_block": 0,
+    "batch_size": 50,
+    "concurrency": 4
+  },
+  "pool": {
+    "name": "ShieldedUSDT",
+    "address": "TQEuSEVRk1GtfExm5q9T8a1w84GvgQJ13V",
+    "usdt_contract": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+  },
+  "monitor": {
+    "timezone": "Asia/Shanghai",
+    "hourly": {
+      "enabled": true,
+      "warning_usdt": 300000,
+      "critical_usdt": 500000
+    },
+    "daily": {
+      "enabled": true,
+      "warning_usdt": 300000,
+      "critical_usdt": 500000
+    }
+  },
+  "slack": {
+    "webhook_url": "https://hooks.slack.com/services/REPLACE/REPLACE/REPLACE",
+    "timeout_seconds": 10
+  },
+  "state_dir": "data",
+  "log_dir": "logs"
+}
